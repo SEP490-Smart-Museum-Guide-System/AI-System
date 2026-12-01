@@ -98,8 +98,6 @@ def add_reference(
     image: UploadFile = File(...),
 ) -> dict[str, object]:
     encoder = get_encoder()
-    if store.count_for_artifact(artifact_id, encoder.model_id) >= settings.MAX_REFERENCE_IMAGES_PER_ARTIFACT:
-        raise HTTPException(status_code=409, detail="Hiện vật đã đạt giới hạn ảnh tham chiếu.")
     content = read_image(image)
     try:
         embedding = encoder.encode(content)

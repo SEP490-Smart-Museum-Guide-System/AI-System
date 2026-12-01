@@ -42,15 +42,17 @@ class ReferenceStoreModelVersionTests(unittest.TestCase):
     def test_quota_is_atomic_across_concurrent_uploads(self):
         from concurrent.futures import ThreadPoolExecutor
         from app.store import ReferenceLimitReached
-        def upload(_):
+        def upload(index):
             try:
-                return self.store.add(7, 'race.png', b'\x00', 1, 'model-a', limit=2)
+                return self.store.add(7, 'race.png', bytes([index]), 1, 'model-a', limit=2)
             except ReferenceLimitReached:
                 return None
         with ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(upload, range(8)))
         self.assertEqual(sum(result is not None for result in results), 2)
         self.assertEqual(self.store.count_for_artifact(7, 'model-a'), 2)
+        index = next(i for i, result in enumerate(results) if result is not None)
+        self.assertEqual(self.store.add(7, 'retry.png', bytes([index]), 1, 'model-a', limit=2), results[index])
 
 
 if __name__ == "__main__":

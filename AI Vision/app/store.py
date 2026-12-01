@@ -87,6 +87,11 @@ class ReferenceStore:
                 # Serialize quota checks across processes, not just within one API worker.
                 lock_key = f"{settings.DB_SCHEMA}:{model_id}:{artifact_id}"
                 connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+                existing = connection.execute(sql.SQL(
+                    "SELECT id FROM {} WHERE artifact_id = %s AND model_id = %s AND embedding = %s LIMIT 1"
+                ).format(_table("artifact_reference_embeddings")), (artifact_id, model_id, embedding)).fetchone()
+                if existing:
+                    return int(existing["id"])
                 count = connection.execute(sql.SQL(
                     "SELECT COUNT(*) AS count FROM {} WHERE artifact_id = %s AND model_id = %s"
                 ).format(_table("artifact_reference_embeddings")), (artifact_id, model_id)).fetchone()
