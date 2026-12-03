@@ -1,4 +1,4 @@
-"""HF-only PyTorch adapter. Reuse the original extractive prompt and source guard."""
+"""HF-only PyTorch adapter using the shared grounded-answer prompt and evidence guard."""
 import json
 import os
 import threading
@@ -22,7 +22,7 @@ class JsonComplete(StoppingCriteria):
             value = json.loads(text)
         except ValueError:
             return False
-        return isinstance(value, dict)
+        return isinstance(value, dict) and set(value) == {'answer', 'supported', 'evidence'}
 
 
 class TorchGuideEngine:
@@ -44,7 +44,7 @@ class TorchGuideEngine:
         if not self.lock.acquire(timeout=0.5):
             raise ChatFailure('Trợ lý đang xử lý câu hỏi khác. Vui lòng thử lại.', 503)
         try:
-            inputs = self.tokenizer(make_prompt(context, question, history), return_tensors='pt', add_special_tokens=False)
+            inputs = self.tokenizer(make_prompt(context, question, history, require_evidence=True), return_tensors='pt', add_special_tokens=False)
             length = inputs['input_ids'].shape[1]
             if length > self.max_input_tokens:
                 raise ChatFailure('Tư liệu và lịch sử hội thoại vượt giới hạn 4.096 token. Hãy rút gọn tư liệu hoặc bắt đầu cuộc trò chuyện mới.', 422)
@@ -56,6 +56,6 @@ class TorchGuideEngine:
                     stopping_criteria=StoppingCriteriaList([JsonComplete(self.tokenizer, length)]),
                 )
             text = self.tokenizer.decode(output[0, length:], skip_special_tokens=True).strip()
-            return ground_answer(parse_answer(text), context)
+            return ground_answer(parse_answer(text), context, question, require_evidence=True)
         finally:
             self.lock.release()

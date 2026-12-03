@@ -111,7 +111,7 @@ credential prompt, không gắn token vào URL/lệnh hoặc commit.
 
 | API | Header | Input | Output |
 |---|---|---|---|
-| `POST /api/v1/guide/answers` | `X-Service-Key` = chat Secret | `context`, `question`, `history` | `answer`, `supported` |
+| `POST /api/v1/guide/answers` | `X-Service-Key` = chat Secret | `context`, `question`, `history` | `answer`, `supported`, `evidence` (exact source excerpt) |
 | `POST /api/v1/tours/recommend` | `X-Service-Key` = tour Secret | `museumId`, `availableMinutes`, `interests`, `maxStops`, `candidates` | `engineVersion`, `estimatedMinutes`, `usedFallback`, `notice`, `stops` |
 
 Request mẫu đầy đủ nằm trong `gradio-guide/examples.json` và được export ra root

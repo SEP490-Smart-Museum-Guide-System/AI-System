@@ -104,8 +104,8 @@ with gr.Blocks(title='SMGS · Chatbot và Tour cá nhân') as demo:
                 '**Ví dụ là dữ liệu giả lập.** Chỉ nhập tư liệu được phép đưa lên demo công khai. '
                 'ZeroGPU có quota, hàng đợi và thời gian khởi động.')
     with gr.Tab('Chatbot hiện vật'):
-        gr.Markdown('`supported=false` nghĩa là chưa có đáp án được chấp nhận từ nguồn. '
-                    'Kiểm tra nội dung câu trả lời; trích đúng nguồn chưa bảo đảm trả lời đúng ý hỏi.')
+        gr.Markdown('Chatbot trả lời trực tiếp từ tư liệu được cung cấp và kèm đoạn chứng cứ nguyên văn. '
+                    '`supported=false` nghĩa là nguồn chưa đủ để trả lời; hãy kiểm tra câu trả lời với tư liệu bảo tàng.')
         context = gr.Textbox(label='Tư liệu hiện vật (JSON)', lines=9, max_length=100000,
                              value=json.dumps(EXAMPLES['chat']['context'], ensure_ascii=False, indent=2))
         question = gr.Textbox(label='Câu hỏi', max_length=1000, value=EXAMPLES['chat']['question'])
@@ -172,8 +172,9 @@ async def queued_answer(body: Question):
                                                 error.get('detail', 'Chưa thể tạo câu trả lời.'))
                         if value.get('ok') is True:
                             from app.engine import ground_answer, parse_answer
-                            # Validate once more at the HTTP boundary; preserve the original response shape.
-                            return ground_answer(parse_answer(json.dumps(value['result'], ensure_ascii=False)), body.context.model_dump())
+                            # Validate the quoted evidence and numeric claims again at the HTTP boundary.
+                            return ground_answer(parse_answer(json.dumps(value['result'], ensure_ascii=False)),
+                                                 body.context.model_dump(), body.question, require_evidence=True)
                         break
                     elif line.startswith('data: ') and kind == 'error':
                         raise HTTPException(503, 'ZeroGPU chưa xử lý được: kiểm tra quota, hàng đợi và log Space.')

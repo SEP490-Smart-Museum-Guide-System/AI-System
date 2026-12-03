@@ -18,7 +18,9 @@ existing quiz Space; it neither imports nor replaces the quiz generator.
 
 - Chat: Qwen2.5-1.5B-Instruct, pinned PyTorch checkpoint
   `989aa7980e4cf806f80c7fef2b1adb7bc71aa306`, real ZeroGPU inference.
-  Reuses the SMGS ONNX service's prompt, JSON parser and exact-source guard.
+  Reuses the SMGS service's prompt and JSON parser. It answers in natural language
+  and returns an exact source `evidence` excerpt; guards validate the excerpt and
+  reject numeric/date claims absent from that excerpt.
   The ONNX decoder itself is not loaded here. No training or Gemini API needed.
 - Tour: the original `AI Tour` TF-IDF/interest/time algorithm and Pydantic schemas,
   copied by the allowlist exporter without changes. Runs CPU, outside GPU allocation.
@@ -43,8 +45,8 @@ the REST key does **not** make the entire Space private.
 
 `GET /live` checks process. `GET /ready` checks that the model loaded and both
 REST keys are configured; it does not promise available GPU quota.
-`examples.json` contains complete request examples. Chat REST returns the original
-`{"answer":"...","supported":true}` schema. Direct Gradio `/hoi_hien_vat`
+`examples.json` contains complete request examples. Chat REST returns
+`{"answer":"...","supported":true,"evidence":"..."}`. Direct Gradio `/hoi_hien_vat`
 returns an `ok/result` or `ok/error` envelope so GPU-worker error details survive.
 Tour output preserves the camelCase `PlanResult` contract, with no model envelope.
 
@@ -59,9 +61,11 @@ caller's responsibility, as in the original AI service contracts.
 Chat accepts 2,048 input tokens, up to four user/assistant pairs, generates at
 most 384 tokens with a 45-second generation budget and a 60-second GPU allocation.
 Generation time limits are not a hard prefill/cancellation guarantee.
-Unsupported/model-invented prose is rejected by the source-containment guard.
-Source containment does not prove semantic relevance; human/domain evaluation is
-still needed. No invented fallback answer is supplied after generation errors.
+Chat answers must include a verbatim evidence span from the supplied source;
+numeric and Roman-numeral claims must also occur in that span. These checks reduce
+hallucinations but cannot independently verify that the museum's stored facts are
+historically correct or prove every paraphrase is semantically entailed. Human/domain
+review of source data remains necessary. No invented fallback answer is supplied after generation errors.
 
 Tours use estimated walking times by room/floor, not actual indoor shortest-path
 navigation. The algorithm can return fallback or zero stops; those states remain

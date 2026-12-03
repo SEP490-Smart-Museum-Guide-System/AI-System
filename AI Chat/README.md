@@ -36,7 +36,7 @@ Thiết lập thủ công cho BE: `ArtifactGuide__Enabled=true`, `ArtifactGuide_
 ## Cách trả lời và giới hạn
 
 - Model nhận tên, mô tả, narration đã xuất bản và bốn cặp hội thoại gần nhất từ BE; không tự đọc DB hoặc sửa dữ liệu.
-- Bản đầu dùng **hỏi đáp trích xuất**: model chọn đoạn trả lời có sẵn trong nguồn. Guard kiểm tra đáp án sau chuẩn hóa phải nằm trong tên/mô tả/narration. Nếu model bịa niên đại hoặc thêm chi tiết không có nguồn, trả `supported=false`; BE hiển thị thông báo thiếu thông tin.
+- Chatbot trả lời trực tiếp bằng ngôn ngữ tự nhiên và yêu cầu model trả kèm `evidence` là đoạn nguyên văn trong tư liệu DB. Guard kiểm tra evidence thuộc đúng nguồn, đồng thời chặn số/niên đại trong câu trả lời nếu không xuất hiện trong evidence. Nếu không đủ nguồn, BE hiển thị thông báo thiếu thông tin. Đây là kiểm soát grounding; nó không phải kiểm chứng độc lập tính đúng lịch sử của bản ghi DB.
 - Guard không chứng minh đoạn trích luôn trả lời đúng câu hỏi. Cần đánh giá ngữ nghĩa trên nhiều hồ sơ; model 1.5B không phải hướng dẫn viên đáng tin cậy tuyệt đối.
 - Context tối đa 2.048 token, đáp án tối đa 384 token, deadline 45 giây. Dữ liệu vượt budget trả 422; không âm thầm cắt nguồn. Prefill từng 128 token để hạn chế RAM cho logits.
 - Một inference tại một thời điểm, chờ khóa 0,5 giây rồi trả 503 nếu bận; không dùng nhiều worker tải trùng model trên máy 16 GB. Liveness dùng route async riêng.
