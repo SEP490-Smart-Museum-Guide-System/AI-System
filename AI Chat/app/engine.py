@@ -83,8 +83,42 @@ def ground_answer(result, context, question='', *, require_evidence=False):
     """Require a source quote, and prevent unsupported numeric/date claims in prose."""
     def normalize(value):
         return ' '.join(unicodedata.normalize('NFC', value).casefold().split())
+
+    def dated_source_fallback():
+        unsupported = {'answer': '', 'supported': False, **({'evidence': ''} if require_evidence else {})}
+        normalized_question = normalize(question)
+        if not re.search(r'\b(?:thời\s*kỳ|thời\s*kì|thời\s*đại|niên\s*đại|giai\s*đoạn|thế\s*kỷ|thế\s*kỉ|thuộc\s*thời|năm\s*nào|bao\s*nhiêu\s*năm|when|period|century)\b', normalized_question):
+            return unsupported
+
+        dated_claim = re.compile(
+            r'\b(?:niên\s*đại|thời\s*kỳ|thời\s*kì|thời\s*đại|giai\s*đoạn|thế\s*kỷ|thế\s*kỉ|triều\s*đại)\b'
+            r'|\bkhoảng\s+\d[\d.,]*\s*năm\b'
+            r'|\b\d[\d.,]*\s*BP\b|\b(?:TCN|SCN)\b'
+            r'|\b\d{3,4}\s*(?:±|\+/-)\s*\d+(?:\s*BP)?\b', re.IGNORECASE)
+        candidates = []
+        for field in ('artifactName', 'description', 'narrationText'):
+            source = context.get(field, '')
+            for line in source.splitlines():
+                for sentence in re.split(r'(?<=[.!?])\s+', line.strip()):
+                    sentence = sentence.strip()
+                    if not sentence or len(sentence) > 1200 or not dated_claim.search(sentence):
+                        continue
+                    # Prefer sentences that explicitly identify a period and give its dating.
+                    has_period_label = bool(re.search(
+                        r'\b(?:niên\s*đại|thời\s*kỳ|thời\s*kì|thời\s*đại|giai\s*đoạn|thế\s*kỷ|thế\s*kỉ)\b',
+                        sentence, re.IGNORECASE))
+                    has_dating = bool(re.search(
+                        r'\d|\b(?:BP|TCN|SCN)\b|khoảng\s+\d', sentence, re.IGNORECASE))
+                    candidates.append((int(has_period_label) + int(has_dating), sentence))
+        if not candidates:
+            return unsupported
+        evidence = max(candidates, key=lambda item: item[0])[1]
+        # This is deliberately extractive: the answer and evidence are the same
+        # published sentence, so no model-generated date or historical label is added.
+        return {'answer': evidence, 'supported': True, 'evidence': evidence}
+
     if not result['supported']:
-        return {'answer': '', 'supported': False, **({'evidence': ''} if require_evidence else {})}
+        return dated_source_fallback()
     evidence = result.get('evidence', '').strip()
     answer = result['answer'].strip()
     if not require_evidence and not evidence:
@@ -93,13 +127,13 @@ def ground_answer(result, context, question='', *, require_evidence=False):
     evidence_norm = normalize(evidence)
     sources = [normalize(context.get(field, '')) for field in ['artifactName', 'description', 'narrationText']]
     if not evidence_norm or not any(evidence_norm in source for source in sources):
-        return {'answer': '', 'supported': False, **({'evidence': ''} if require_evidence else {})}
+        return dated_source_fallback()
     if require_evidence:
         numeric = re.compile(r'(?<!\w)(?:\d+(?:[.,]\d+)*|[ivxlcdm]{1,8})(?!\w)', re.IGNORECASE)
         evidence_numbers = {normalize(token) for token in numeric.findall(evidence)}
         answer_numbers = {normalize(token) for token in numeric.findall(answer)}
         if not answer or not answer_numbers.issubset(evidence_numbers):
-            return {'answer': '', 'supported': False, 'evidence': ''}
+            return dated_source_fallback()
         return {'answer': answer, 'supported': True, 'evidence': evidence}
     return {'answer': answer, 'supported': True}
 
