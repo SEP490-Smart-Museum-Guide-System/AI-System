@@ -16,8 +16,8 @@ startup_duration_timeout: 1h
 Select **ZeroGPU** in Space hardware. This is a separate deployment from the
 existing quiz Space; it neither imports nor replaces the quiz generator.
 
-- Chat: Qwen2.5-1.5B-Instruct, pinned PyTorch checkpoint
-  `989aa7980e4cf806f80c7fef2b1adb7bc71aa306`, real ZeroGPU inference.
+- Chat: Qwen2.5-3B-Instruct, pinned PyTorch checkpoint
+  `aa8e72537993ba99e69dfaafa59ed015b17504d1`, real ZeroGPU inference.
   Reuses the SMGS service's prompt and JSON parser. It answers in natural language
   and returns an exact source `evidence` excerpt; guards validate the excerpt and
   reject numeric/date claims absent from that excerpt.

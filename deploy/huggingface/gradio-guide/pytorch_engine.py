@@ -8,8 +8,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, StoppingCriteria, 
 
 from app.engine import ChatFailure, ground_answer, make_prompt, parse_answer
 
-MODEL_ID = 'Qwen/Qwen2.5-1.5B-Instruct'
-REVISION = '989aa7980e4cf806f80c7fef2b1adb7bc71aa306'
+MODEL_ID = 'Qwen/Qwen2.5-3B-Instruct'
+REVISION = 'aa8e72537993ba99e69dfaafa59ed015b17504d1'
 
 
 class JsonComplete(StoppingCriteria):

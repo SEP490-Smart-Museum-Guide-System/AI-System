@@ -137,7 +137,7 @@ async def ready():
     configured = len(CHAT_KEY) >= 32 and len(TOUR_KEY) >= 32
     return JSONResponse(status_code=200 if configured else 503, content={
         'status': 'ok' if configured else 'configuration_required', 'model_ready': True,
-        'model': 'Qwen2.5-1.5B-Instruct / PyTorch', 'device': ENGINE.device,
+        'model': 'Qwen2.5-3B-Instruct / PyTorch', 'device': ENGINE.device,
         'chat_api_configured': len(CHAT_KEY) >= 32, 'tour_api_configured': len(TOUR_KEY) >= 32,
         'tour_engine': 'content-tfidf-v1', 'note': 'Readiness does not guarantee ZeroGPU quota or uptime.',
     })
