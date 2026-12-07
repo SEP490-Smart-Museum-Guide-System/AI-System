@@ -97,7 +97,7 @@ def generate_grounded_question(engine, name, source, difficulty, excluded, passa
                     raise CandidateFailure('question_schema','Chỉ trả JSON một trường question bằng tiếng Việt, không thêm options hoặc đáp án.') from error
             return validate_indexed_question(text,source,passages,target_index,excluded,name)
         return engine.generate_json(prompt, validate,
-            max_new_tokens=120 if constrained else 300, prefix=prefix, deadline_seconds=80,
+            max_new_tokens=80 if constrained else 220, prefix=prefix, deadline_seconds=80,
             temperature=0.35 if attempt > 1 else 0.0,
             seed=int.from_bytes(hashlib.sha256(f'{source}\0{target_index}\0{attempt}'.encode()).digest()[:4], 'big'))
     finally:

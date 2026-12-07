@@ -36,22 +36,29 @@ def checked(name, source, difficulty, excluded_json='[]'):
     return name.strip(), source.strip(), difficulty, excluded
 
 
-@spaces.GPU(duration=lambda name, source, difficulty, excluded, count, language='vi': 45 if count == 1 else 90)
-def gpu_quiz(name, source, difficulty, excluded, count, language='vi'):
+@spaces.GPU(duration=lambda name, source, difficulty, excluded, count, language='vi', source_questions=None: 45 if (count == 1 or (language == 'en' and source_questions)) else 90)
+def gpu_quiz(name, source, difficulty, excluded, count, language='vi', source_questions=None):
     try:
         return generate_quiz_set(ENGINE, name, source, difficulty, excluded, count,
-                                 language=language, budget_seconds=40 if count == 1 else 85)
+                                 language=language, source_questions=source_questions,
+                                 budget_seconds=40 if (count == 1 or (language == 'en' and source_questions)) else 85)
     except ChatFailure as error:
         # Convert inside the worker: ZeroGPU otherwise discards custom error text.
         raise gr.Error(str(error)) from error
 
 
-def submit(name, source, difficulty, excluded_json='[]', count=5, language='vi'):
+def submit(name, source, difficulty, excluded_json='[]', count=5, language='vi', source_questions_json='[]'):
     try:
         name, source, difficulty, excluded = checked(name, source, difficulty, excluded_json)
         if type(count) is not int or count not in (1, 3, 5):
             raise ValueError('Chọn bộ 1, 3 hoặc 5 câu hỏi.')
-        return gpu_quiz(name, source, difficulty, excluded, count, language)
+        try:
+            source_questions = json.loads(source_questions_json or '[]')
+        except (ValueError, TypeError) as error:
+            raise ValueError('Danh sách câu hỏi nguồn phải là JSON array.') from error
+        if not isinstance(source_questions, list) or len(source_questions) > 5:
+            raise ValueError('Danh sách câu hỏi nguồn tối đa 5 câu.')
+        return gpu_quiz(name, source, difficulty, excluded, count, language, source_questions)
     except gr.Error:
         raise
     except (ValueError, ChatFailure) as error:
@@ -84,7 +91,8 @@ demo = gr.Interface(fn=submit,
         gr.Dropdown(DIFFICULTIES, value='easy', label='Mức độ'),
         gr.Textbox(label='Câu hỏi đã có (JSON array, tùy chọn)', value='[]', max_length=6000),
         gr.Dropdown([1, 3, 5], value=5, label='Số lượng câu hỏi'),
-        gr.Dropdown(['vi', 'en'], value='vi', label='Ngôn ngữ bản nháp')],
+        gr.Dropdown(['vi', 'en'], value='vi', label='Ngôn ngữ bản nháp'),
+        gr.Textbox(label='Câu hỏi nguồn để dịch (JSON array, nội bộ)', value='[]', visible=False, max_length=20000)],
     outputs=gr.JSON(label='Bộ quiz nháp — kiểm tra số câu, đáp án và nguồn trước khi lưu'),
     title='SMGS · Quiz và thuyết minh từ tư liệu hiện vật',
     description='Mặc định tạo bộ 5 câu trắc nghiệm tiếng Việt, mỗi câu theo một dữ kiện riêng. AI soạn câu hỏi; đáp án và trích dẫn bám nguồn. Với dữ kiện nhận diện được, lựa chọn nhiễu lấy từ danh sách tiếng Việt có kiểm soát. Kết quả cần người duyệt. Cả bộ dùng một lượt cấp GPU; nếu thiếu câu sẽ ghi complete=false. Chỉ dán tư liệu được phép công khai; ZeroGPU có quota và hàng đợi.',
@@ -126,6 +134,7 @@ class QuizPayload(BaseModel):
     audience: Literal['children', 'general', 'scholar'] = 'general'
     tone: Literal['vivid', 'inspiring', 'academic'] = 'vivid'
     excludeQuestions: list[str] = Field(default_factory=list, max_length=5)
+    sourceQuestions: list[dict] = Field(default_factory=list, max_length=5)
     count: Literal[1] = 1  # BE includes count on single quiz and narration requests.
 
 
@@ -139,7 +148,10 @@ async def queued_quiz(body, x_service_key, count, ip_token=''):
     if body.mode != 'quiz': raise HTTPException(422, 'Space này chỉ triển khai mode quiz.')
     try: name, source, difficulty, excluded = checked(body.artifactName, body.sourceText, body.difficulty, json.dumps(body.excludeQuestions))
     except ValueError as error: raise HTTPException(422, str(error)) from error
-    return await queued_result(PORT, 'tao_quiz', [name, source, difficulty, json.dumps(excluded, ensure_ascii=False), count, body.languageCode], ip_token, timeout=210)
+    return await queued_result(PORT, 'tao_quiz', [
+        name, source, difficulty, json.dumps(excluded, ensure_ascii=False), count, body.languageCode,
+        json.dumps(body.sourceQuestions, ensure_ascii=False),
+    ], ip_token, timeout=210)
 
 
 async def queued_narration(body, x_service_key, ip_token=''):

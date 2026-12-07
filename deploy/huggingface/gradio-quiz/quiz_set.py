@@ -1,8 +1,9 @@
 """Compose a bounded quiz set inside one GPU allocation, using SMGS validators."""
+import json
 import time
 import logging
 from app.engine import ChatFailure
-from app.studio import english_question
+from app.studio import batch_english_questions, english_question, validate_draft
 from grounded_quiz import evidence_passages, generate_grounded_question
 from quiz_quality import DiversityGuard, evidence_order, question_guidance
 
@@ -29,21 +30,112 @@ class DeadlineEngine:
         return self.engine.generate_json(prompt, validator, **kwargs)
 
 
-def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, language='vi', budget_seconds=85, clock=time.monotonic):
+def _english_stem(name, quote):
+    guidance = question_guidance(name, quote)
+    topic = guidance['topic'] if guidance['answer'] else None
+    stem = ENGLISH_STEMS.get(topic)
+    if topic == 'shape' and quote.lower().startswith('miệng'):
+        stem = 'How is the mouth of the object shaped?'
+    return stem
+
+
+def _translate_candidates(bounded, name, candidates, excluded):
+    """Translate validated Vietnamese questions to English, batching first to cut LLM calls."""
+    if not candidates:
+        return [], None
+    stems = [_english_stem(name, item['evidenceQuote']) for item in candidates]
+    if len(candidates) >= 2:
+        if not bounded.lock.acquire(timeout=10):
+            raise ChatFailure('Model đang bận. Vui lòng thử lại.', 503)
+        try:
+            return batch_english_questions(bounded, candidates, excluded, stems=stems), None
+        except ChatFailure as error:
+            logging.getLogger(__name__).warning('Batch EN translation fallback: code=%s status=%s',
+                getattr(error, 'code', error.status), error.status)
+            if error.status != 502:
+                return [], error
+        finally:
+            bounded.lock.release()
+
+    translated, last_error = [], None
+    for item, stem in zip(candidates, stems):
+        previous = [*excluded, *(q['question'] for q in translated)]
+        if not bounded.lock.acquire(timeout=10):
+            last_error = ChatFailure('Model đang bận. Vui lòng thử lại.', 503)
+            break
+        try:
+            translated.append(english_question(bounded, item, previous, question_stem=stem))
+        except ChatFailure as error:
+            last_error = error
+            logging.getLogger(__name__).warning('Single EN translation rejected: code=%s',
+                getattr(error, 'code', error.status))
+            if error.status != 502:
+                break
+        finally:
+            bounded.lock.release()
+    return translated, last_error
+
+
+def _validated_source_questions(source_questions, source, count):
+    validated = []
+    seen_quotes = set()
+    for raw in (source_questions or [])[:count]:
+        if not isinstance(raw, dict):
+            continue
+        candidate = {
+            'question': raw.get('question', ''),
+            'options': raw.get('options', []),
+            'correctIndex': raw.get('correctIndex', -1),
+            'explanation': raw.get('explanation') or raw.get('evidenceQuote', ''),
+            'evidenceQuote': raw.get('evidenceQuote', ''),
+        }
+        try:
+            checked = validate_draft(json.dumps(candidate, ensure_ascii=False), source, 'quiz', [])
+        except ChatFailure:
+            continue
+        validated.append(checked)
+        seen_quotes.add(checked['evidenceQuote'])
+    return validated, seen_quotes
+
+
+def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, language='vi',
+                      source_questions=None, budget_seconds=85, clock=time.monotonic):
     if type(count) is not int or count not in (1, 3, 5):
         raise ValueError('Chọn bộ 1, 3 hoặc 5 câu hỏi.')
     if language not in ('vi', 'en'):
         raise ValueError('Unsupported draft language')
     bounded = DeadlineEngine(engine, clock() + budget_seconds, clock)
     questions, warnings, used_evidence = [], [], []
+    last_error = None
+
+    # Fast path: translate already-grounded Vietnamese questions directly to English.
+    if language == 'en' and source_questions:
+        validated_sources, _ = _validated_source_questions(source_questions, source, count)
+        if validated_sources:
+            translated, last_error = _translate_candidates(bounded, name, validated_sources, excluded)
+            questions.extend(translated)
+            used_evidence.extend(q['evidenceQuote'] for q in translated)
+            if len(questions) >= count:
+                return {
+                    'requestedCount': count, 'generatedCount': len(questions), 'complete': True,
+                    'isDraft': True, 'reviewRequired': True,
+                    'distinctEvidenceCount': len(set(used_evidence)),
+                    'questions': questions[:count], 'warnings': [],
+                }
+
     passages = evidence_passages(source)
     order = evidence_order(passages, name, excluded)
     guard = DiversityGuard(name, excluded)
-    calls, max_calls, last_error, fatal = 0, max(4, count * 3), None, False
+    calls, max_calls, fatal = 0, max(4, count * 3), False
+    pending_vi = []
+    needed = count - len(questions)
+
     for target_index in order:
-        if len(questions) >= count or calls >= max_calls:
+        if len(questions) + len(pending_vi) >= count or calls >= max_calls:
             break
-        previous = [*excluded, *(q['question'] for q in questions)]
+        if passages[target_index] in used_evidence:
+            continue
+        previous = [*excluded, *(q['question'] for q in questions), *(q['question'] for q in pending_vi)]
         feedback = None
         for attempt in (1, 2):
             if calls >= max_calls:
@@ -52,23 +144,12 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
             try:
                 question, evidence_index = generate_grounded_question(bounded, name, source, difficulty,
                     previous, passages, target_index, attempt, feedback)
-                localized = question
-                if language == 'en':
-                    if not bounded.lock.acquire(timeout=10):
-                        raise ChatFailure('Model đang bận. Vui lòng thử lại.', 503)
-                    try:
-                        quote = question['evidenceQuote']
-                        guidance = question_guidance(name, quote)
-                        topic = guidance['topic'] if guidance['answer'] else None
-                        stem = ENGLISH_STEMS.get(topic)
-                        if topic == 'shape' and quote.lower().startswith('miệng'):
-                            stem = 'How is the mouth of the object shaped?'
-                        localized = english_question(bounded, question, previous, question_stem=stem)
-                    finally:
-                        bounded.lock.release()
                 guard.accept(question)
-                questions.append(localized)
-                used_evidence.append(evidence_index)
+                if language == 'vi':
+                    questions.append(question)
+                    used_evidence.append(evidence_index)
+                else:
+                    pending_vi.append(question)
                 break
             except ChatFailure as error:
                 last_error = error
@@ -80,15 +161,24 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
                 feedback = {'code': getattr(error, 'code', 'invalid_draft'), 'message': str(error)}
         if fatal:
             break
+
+    if language == 'en' and pending_vi:
+        existing_en = [*excluded, *(q['question'] for q in questions)]
+        translated, trans_error = _translate_candidates(bounded, name, pending_vi, existing_en)
+        if trans_error is not None:
+            last_error = trans_error
+        questions.extend(translated)
+        used_evidence.extend(q['evidenceQuote'] for q in translated)
+
     if not questions and last_error:
         raise last_error
     complete = len(questions) == count
     if not complete:
         if last_error:
             warnings.append(str(last_error))
-        if len(order) < count:
+        if len(order) < count and not source_questions:
             warnings.append('Chưa đủ đoạn tư liệu khác nhau để phân bổ mỗi câu một dữ kiện; hãy bổ sung nguồn.')
         warnings.insert(0, f'Mới tạo {len(questions)}/{count} câu hợp lệ. Bộ câu hỏi chưa hoàn tất; cần kiểm tra và tạo tiếp.')
     return {'requestedCount': count, 'generatedCount': len(questions), 'complete': complete,
-        'isDraft': True, 'reviewRequired': True, 'distinctEvidenceCount':len(set(used_evidence)),
+        'isDraft': True, 'reviewRequired': True, 'distinctEvidenceCount': len(set(used_evidence)),
         'questions': questions, 'warnings': warnings}

@@ -1,5 +1,6 @@
 """Bounded ONNX CPU inference on the existing Space when ZeroGPU quota is gone."""
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -44,7 +45,8 @@ class CpuStudio:
         path = snapshot_download(model_id, revision=revision, token=False,
             allow_patterns=['onnx/model_q4.onnx*', 'config.json', 'generation_config.json',
                             'tokenizer.json', 'tokenizer_config.json'])
-        engine = OnnxChat(path, threads=2, max_input_tokens=4096, max_new_tokens=768, deadline_seconds=170)
+        cpu_threads = max(1, min(int(os.environ.get('SMGS_CPU_THREADS', min(max(os.cpu_count() or 2, 2), 6))), 8))
+        engine = OnnxChat(path, threads=cpu_threads, max_input_tokens=4096, max_new_tokens=768, deadline_seconds=170)
 
         class Adapter:
             lock = engine.lock
@@ -114,7 +116,8 @@ class CpuStudio:
             if body.mode == 'narration':
                 return generate_draft(engine, body)
             result = generate_quiz_set(engine, body.artifactName, body.sourceText, body.difficulty,
-                                       body.excludeQuestions, count or 1, language=getattr(body, 'languageCode', 'vi'), budget_seconds=170)
+                                       body.excludeQuestions, count or 1, language=getattr(body, 'languageCode', 'vi'),
+                                       source_questions=getattr(body, 'sourceQuestions', None), budget_seconds=170)
             if count is not None:
                 return result
             if result.get('generatedCount') != 1 or not result.get('complete'):

@@ -15,10 +15,13 @@ LOGGER = logging.getLogger(__name__)
 
 
 class JsonComplete(StoppingCriteria):
-    def __init__(self, tokenizer, prompt_length, prefix):
+    def __init__(self, tokenizer, prompt_length, prefix, brace_ids=None):
         self.tokenizer, self.prompt_length, self.prefix = tokenizer, prompt_length, prefix
+        self.brace_ids = brace_ids
 
     def __call__(self, input_ids, scores, **kwargs):
+        if self.brace_ids is not None and int(input_ids[0, -1]) not in self.brace_ids:
+            return False
         text = self.prefix + self.tokenizer.decode(input_ids[0, self.prompt_length:], skip_special_tokens=True).strip()
         try:
             return isinstance(json.loads(text), dict)
@@ -31,8 +34,15 @@ class TorchQuizEngine:
     def __init__(self, model_id=MODEL_ID, revision=REVISION):
         self.device = os.environ.get('SMGS_DEVICE', 'cuda' if os.environ.get('SPACE_ID') else 'cpu')
         if self.device not in {'cuda', 'cpu'}: raise ValueError('Unsupported SMGS_DEVICE')
-        torch.set_num_threads(2)
+        cpu_threads = max(1, min(int(os.environ.get('SMGS_CPU_THREADS', min(max(os.cpu_count() or 2, 2), 6))), 8))
+        torch.set_num_threads(cpu_threads)
+        if self.device == 'cuda' and torch.cuda.is_available():
+            torch.backends.cuda.matmul.allow_tf32 = True
         self.tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, trust_remote_code=False)
+        self._brace_ids = {
+            token_id for token, token_id in self.tokenizer.get_vocab().items()
+            if '}' in token or '}' in self.tokenizer.decode([token_id], skip_special_tokens=False)
+        }
         self.model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, trust_remote_code=False,
             dtype=torch.float16 if self.device == 'cuda' else torch.float32).to(self.device).eval()
         self.lock = threading.Lock()
@@ -56,7 +66,7 @@ class TorchQuizEngine:
                 min_new_tokens=min(min_new_tokens, min(max_new_tokens or 350, 1280)),
                 repetition_penalty=repetition_penalty,
                 max_time=min(deadline_seconds or 40, 40), pad_token_id=self.tokenizer.eos_token_id,
-                stopping_criteria=StoppingCriteriaList([JsonComplete(self.tokenizer, length, prefix)]))
+                stopping_criteria=StoppingCriteriaList([JsonComplete(self.tokenizer, length, prefix, self._brace_ids)]))
         text = prefix + self.tokenizer.decode(output[0, length:], skip_special_tokens=True).strip()
         # The shared SMGS validator rejects incomplete JSON, fabricated numbers and unsupported answers.
         try:

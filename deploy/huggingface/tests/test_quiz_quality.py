@@ -216,6 +216,50 @@ Ngày nay, những chiếc ấm gốm hình chim phượng mang giá trị lịc
         self.assertEqual(error.exception.status,504)
         self.assertEqual(len(engine.calls),0)
 
+    def test_english_fast_path_batches_validated_source_questions(self):
+        vi_result=generate_quiz_set(ScriptedEngine(),NAME,SOURCE,'easy',[],3)
+        calls=[]
+        class BatchEngEngine:
+            lock=threading.Lock()
+            def generate_json(self,prompt,validator,**kwargs):
+                calls.append(kwargs.get('prefix'))
+                return validator(json.dumps({'items':[
+                    {'id':0,'question':'What was this object used for?','explanation':'The vessel was used to store water.',
+                     'option0':'Storing water','option1':'Weaving','option2':'Cooking','option3':'Writing'},
+                    {'id':1,'question':'What material is the object made of?','explanation':'The material of the object is terracotta.',
+                     'option0':'Terracotta','option1':'Wood','option2':'Glass','option3':'Iron'},
+                    {'id':2,'question':'How is the mouth of the object shaped?','explanation':'The mouth of the vessel is wide.',
+                     'option0':'Wide flare','option1':'Narrow','option2':'Flat','option3':'Pointed'},
+                ]}))
+        en_result=generate_quiz_set(BatchEngEngine(),NAME,SOURCE,'easy',[],3,language='en',source_questions=vi_result['questions'])
+        self.assertTrue(en_result['complete'])
+        self.assertEqual(en_result['generatedCount'],3)
+        self.assertEqual(calls,['{"items":['])
+
+    def test_english_batch_falls_back_to_single_translation(self):
+        vi_result=generate_quiz_set(ScriptedEngine(),NAME,SOURCE,'easy',[],3)
+        calls=[]
+        singles=[
+            {'question':'What was this object used for?','explanation':'The vessel was used to store water.',
+             'option0':'Storing water','option1':'Weaving','option2':'Cooking','option3':'Writing'},
+            {'question':'What material is the object made of?','explanation':'The material of the object is terracotta.',
+             'option0':'Terracotta','option1':'Wood','option2':'Glass','option3':'Iron'},
+            {'question':'How is the mouth of the object shaped?','explanation':'The mouth of the vessel is wide.',
+             'option0':'Wide flare','option1':'Narrow','option2':'Flat','option3':'Pointed'},
+        ]
+        class FallbackEngEngine:
+            lock=threading.Lock()
+            def generate_json(self,prompt,validator,**kwargs):
+                prefix=kwargs.get('prefix')
+                calls.append(prefix)
+                if prefix=='{"items":[':
+                    return validator('{invalid json')
+                return validator(json.dumps(singles[len(calls)-2]))
+        en_result=generate_quiz_set(FallbackEngEngine(),NAME,SOURCE,'easy',[],3,language='en',source_questions=vi_result['questions'])
+        self.assertTrue(en_result['complete'])
+        self.assertEqual(en_result['generatedCount'],3)
+        self.assertEqual(calls,['{"items":[','{"question":','{"question":','{"question":'])
+
 
 if __name__=='__main__':
     unittest.main()

@@ -154,6 +154,10 @@ class OnnxChat:
         options.log_severity_level = 3
         self.session = ort.InferenceSession(str(model_dir / 'onnx/model_q4.onnx'), sess_options=options, providers=['CPUExecutionProvider'])
         self.tokenizer = Tokenizer.from_file(str(model_dir / 'tokenizer.json'))
+        self._brace_ids = {
+            token_id for token_id in range(self.tokenizer.get_vocab_size())
+            if '}' in self.tokenizer.decode([token_id], skip_special_tokens=False)
+        }
         self.input_meta = {i.name: i for i in self.session.get_inputs()}
         self.output_names = [i.name for i in self.session.get_outputs()]
         self.logits_index = self.output_names.index('logits')
@@ -222,12 +226,13 @@ class OnnxChat:
             if next_token in self.eos_ids:
                 break
             generated.append(next_token)
-            text = prefix + self.tokenizer.decode(generated, skip_special_tokens=True)
-            try:
-                json.loads(text)
-            except ValueError:
-                pass
-            else:
-                return validator(text)
+            if next_token in self._brace_ids:
+                text = prefix + self.tokenizer.decode(generated, skip_special_tokens=True)
+                try:
+                    json.loads(text)
+                except ValueError:
+                    pass
+                else:
+                    return validator(text)
             logits = forward([next_token])
         return validator(prefix + self.tokenizer.decode(generated, skip_special_tokens=True))
