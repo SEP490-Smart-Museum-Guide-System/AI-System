@@ -26,7 +26,11 @@ FACETS = (
 )
 STOP = set('la co duoc cua va nay do cac mot nhung hien vat nao gi nhu the bao nhieu de lam bang tu su dung viec khi thi ve voi ky thuat phuong phap chat lieu vat cong muc dich che tac tao loai cach hinh dang'.split())
 META = re.compile(r'^(?:đây là\s+)?(?:tư liệu giả lập|dữ liệu kiểm thử)|^không phải hồ sơ hiện vật thật|^lưu ý.*kiểm thử', re.I)
-FOREIGN_WORDS = {'ceramic','metal','plastic','wood','water','yes','no','none'}
+FOREIGN_WORDS = {
+    'ceramic', 'metal', 'plastic', 'wood', 'water', 'yes', 'no', 'none',
+    'artifact', 'object', 'material', 'made', 'from', 'what', 'which', 'where',
+    'when', 'why', 'how', 'this', 'used', 'named',
+}
 
 
 def folded(text):
@@ -93,6 +97,13 @@ HISTORICAL_FACTS = (
     ('surface_condition', r'\b(?:dấu vết|tình trạng)\s+(nứt và mài mòn|mài mòn|oxy hóa|sứt mẻ|bạc màu|bong tróc)\b',
      'Bề mặt hiện vật có dấu vết tình trạng nào theo thời gian?',
      ('Phủ sơn mới hoàn toàn', 'Bọc nhựa tổng hợp', 'Mạ crôm sáng bóng', 'Đánh bóng công nghiệp')),
+    ('culture', r'(?:thuộc|gắn với|đặc trưng của)\s+(văn hóa\s+'
+     rf'(?-i:{CAPITALIZED_WORD}(?:[ -]{CAPITALIZED_WORD}){{0,3}}))',
+     'Theo tư liệu, hiện vật thuộc nền văn hóa nào?',
+     ('Văn hóa Phùng Nguyên', 'Văn hóa Đông Sơn', 'Văn hóa Sa Huỳnh', 'Văn hóa Óc Eo', 'Văn hóa Hòa Bình')),
+    ('color', r'\b(màu\s+(?:vàng nâu nhạt|nâu tự nhiên|xanh lam|xanh ngọc|xanh lục|đỏ son|trắng ngà|nâu sẫm|nâu đỏ|vàng nhạt|xám trắng|đen bóng|vàng|nâu|xanh|trắng|đỏ|đen|xám))\b',
+     'Theo tư liệu, hiện vật có màu sắc nào?',
+     ('Màu tím sẫm', 'Màu hồng phấn', 'Màu cam huỳnh quang', 'Màu xanh dương đậm', 'Màu trắng bạc')),
 )
 
 
@@ -115,6 +126,8 @@ HISTORICAL_QUESTIONS = (
     ('ceramic_type', r'(?:dòng|loại) gốm (?:nào|gì)'),
     ('owner_user', r'(?:được ai|gắn (?:với|liền với) ai|ai (?:đã |từng )?sử dụng|của ai|người nào)'),
     ('surface_condition', r'(?:dấu vết|tình trạng|bề mặt)[^?]{0,35}(?:nào|gì|ra sao)'),
+    ('culture', r'văn hóa (?:nào|gì)|thuộc (?:nền )?văn hóa'),
+    ('color', r'màu (?:sắc )?(?:nào|gì)'),
 )
 
 
@@ -158,7 +171,7 @@ def question_guidance(name, quote):
 
 
 def validate_language(candidate, source, name):
-    if re.search(r'^(?:what|which|where|how|when|why|is|are|does|do)\b',without_name(candidate['question'],name)):
+    if re.search(r'^(?:what|which|where|how|when|why|is|are|does|do|the|this|that)\b',without_name(candidate['question'],name)):
         raise CandidateFailure('language','Câu hỏi phải viết bằng tiếng Việt, không dùng câu hỏi tiếng Anh.')
     for text in [candidate['question'],*candidate['options']]:
         if any(char.isalpha() and 'LATIN' not in unicodedata.name(char,'') and char not in source+name for char in text):
