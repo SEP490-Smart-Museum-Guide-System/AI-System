@@ -14,6 +14,9 @@ MODEL_ID = 'onnx-community/Qwen2.5-1.5B-Instruct'
 REVISION = 'd54957e3af1be04546436e874a60fe386041b244'
 NARRATION_MODEL_ID = 'onnx-community/Qwen3-4B-Instruct-2507-ONNX'
 NARRATION_REVISION = '2bdfea4417ee390519508a6bc7dfbc36f3572981'
+# BE/frontend requests time out at 240s; a 60s queue wait plus the 170s CPU
+# inference budget leaves a small response margin for the active request.
+CPU_SLOT_WAIT_SECONDS = 60
 
 
 class CpuStudio:
@@ -58,12 +61,15 @@ class CpuStudio:
         return self._engine is not None or self._narration_engine is not None
 
     def generate(self, body, count=None):
-        if not self._slot.acquire(blocking=False):
-            error = ChatFailure('Model CPU đang bận. Vui lòng chờ lượt đang chạy hoàn tất.', 429)
+        queued_at = time.monotonic()
+        if not self._slot.acquire(timeout=CPU_SLOT_WAIT_SECONDS):
+            LOGGER.warning('CPU draft queue timed out mode=%s waitSeconds=%d', body.mode, CPU_SLOT_WAIT_SECONDS)
+            error = ChatFailure('Model CPU đang bận. Lượt này đã chờ nhưng chưa được xử lý; hệ thống sẽ thử lại tự động.', 503)
             error.code = 'CPU_STUDIO_BUSY'
             raise error
         started = time.monotonic()
-        LOGGER.warning('CPU draft started mode=%s sourceChars=%d', body.mode, len(body.sourceText))
+        LOGGER.warning('CPU draft started mode=%s sourceChars=%d queueWaitSeconds=%.1f',
+                       body.mode, len(body.sourceText), started - queued_at)
         try:
             attribute = '_narration_engine' if body.mode == 'narration' else '_engine'
             engine = getattr(self, attribute)
