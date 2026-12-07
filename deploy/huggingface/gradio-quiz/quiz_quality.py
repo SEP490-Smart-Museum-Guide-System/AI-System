@@ -71,6 +71,23 @@ def questions_equivalent(left, right, name):
 # comma can detach the subject from its period, trading route or findspot.
 CAPITALIZED_WORD = r'[A-ZÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬĐÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ][^\W\d_]*'
 HISTORICAL_FACTS = (
+    ('discoverers', r'(?:di tích|hiện vật|địa điểm)\s+(?:được|do)\s+(?:hai|2)\s+chuyên gia khảo cổ\s+(?:là\s+)?'
+     r'((?:ông|bà)\s+' + CAPITALIZED_WORD + r'(?:\s+' + CAPITALIZED_WORD + r'){1,3}\s+và\s+(?:ông|bà)\s+'
+     + CAPITALIZED_WORD + r'(?:\s+' + CAPITALIZED_WORD + r'){1,3})',
+     'Theo tư liệu, những chuyên gia nào phát hiện di tích?',
+     ('Ông Trần Văn Minh và bà Nguyễn Thị Hoa', 'Ông Lê Hoàng Nam và bà Phạm Thị Lan',
+      'Ông Nguyễn Văn An và bà Trần Thị Mai')),
+    ('discovery_year', r'(?:được\s+)?phát hiện\s+năm\s+(\d{4})\b',
+     'Di tích được phát hiện vào năm nào theo tư liệu?', ('1983', '1984', '1986', '1987', '1990')),
+    ('site_alias', r'(?:còn\s+(?:được\s+)?gọi\s+là|còn\s+có\s+tên\s+là)\s+([^.!?]+)',
+     'Theo tư liệu, di tích còn được gọi bằng tên nào?',
+     ('Gò Đống Đa', 'Gò Xéo', 'Gò Vấp', 'Gò Thành')),
+    ('site_length', r'\bdài\s+(?:khoảng\s+)?(\d+(?:[,.]\d+)?\s*(?:m|km))\s+theo\s+hướng\s+',
+     'Di tích có chiều dài khoảng bao nhiêu theo tư liệu?', ('500 m', '600 m', '900 m', '1 km', '2 km')),
+    ('site_area', r'\bdiện\s+tích\s+(?:khảo\s+cổ\s+)?(?:khoảng\s+)?(\d+(?:[,.]\d+)?\s*(?:ha|m²|m2))\b',
+     'Khu vực di tích có diện tích khoảng bao nhiêu?', ('1 ha', '3 ha', '5 ha', '10 ha')),
+    ('site_elevation', r'\b(?:ở\s+)?độ\s+cao\s+(?:khoảng\s+)?(\d+(?:[,.]\d+)?\s*m)\s+so\s+với\s+mực\s+nước\s+biển',
+     'Theo tư liệu, gò cao khoảng bao nhiêu so với mực nước biển?', ('1 m', '2 m', '4 m', '5 m', '10 m')),
     ('findspot', r'(?:tìm thấy|phát hiện)\s+(?:được\s+)?(?:trong|tại|ở)\s+'
      rf'((?:tàu cổ|tàu đắm|di chỉ|di tích|hang động)\s+(?-i:{CAPITALIZED_WORD}(?:[ -]{CAPITALIZED_WORD})*))',
      'Những hiện vật được nhắc đến trong tư liệu đã được tìm thấy ở đâu?',
@@ -97,13 +114,16 @@ HISTORICAL_FACTS = (
     ('surface_condition', r'\b(?:dấu vết|tình trạng)\s+(nứt và mài mòn|mài mòn|oxy hóa|sứt mẻ|bạc màu|bong tróc)\b',
      'Bề mặt hiện vật có dấu vết tình trạng nào theo thời gian?',
      ('Phủ sơn mới hoàn toàn', 'Bọc nhựa tổng hợp', 'Mạ crôm sáng bóng', 'Đánh bóng công nghiệp')),
-    ('culture', r'(?:thuộc|gắn với|đặc trưng của)\s+(văn hóa\s+'
+    ('culture', r'(?:thuộc|gắn với|đặc trưng của|truyền thống)\s+(văn hóa\s+'
      rf'(?-i:{CAPITALIZED_WORD}(?:[ -]{CAPITALIZED_WORD}){{0,3}}))',
      'Theo tư liệu, hiện vật thuộc nền văn hóa nào?',
      ('Văn hóa Phùng Nguyên', 'Văn hóa Đông Sơn', 'Văn hóa Sa Huỳnh', 'Văn hóa Óc Eo', 'Văn hóa Hòa Bình')),
     ('color', r'\b(màu\s+(?:vàng nâu nhạt|nâu tự nhiên|xanh lam|xanh ngọc|xanh lục|đỏ son|trắng ngà|nâu sẫm|nâu đỏ|vàng nhạt|xám trắng|đen bóng|vàng|nâu|xanh|trắng|đỏ|đen|xám))\b',
      'Theo tư liệu, hiện vật có màu sắc nào?',
      ('Màu tím sẫm', 'Màu hồng phấn', 'Màu cam huỳnh quang', 'Màu xanh dương đậm', 'Màu trắng bạc')),
+    ('age_dating', r'\b((?:cách ngày nay\s+)?khoảng\s+\d[\d.,]*\s*(?:±\s*\d[\d.,]*\s*)?(?:năm|BP)|thế kỷ\s+[IVXLC]+(?:[–-][IVXLC]+)?)\b',
+     'Theo tư liệu, niên đại được nhắc đến là khoảng thời gian nào?',
+     ('Khoảng 50 năm gần đây', 'Thế kỷ XXI', 'Khoảng 100 năm', 'Đầu thế kỷ XX')),
 )
 
 
@@ -111,7 +131,9 @@ def historical_guidance(quote):
     for topic, pattern, question, alternatives in HISTORICAL_FACTS:
         match = re.search(pattern, quote, re.I)
         if match:
-            answer = match.group(1)
+            answer = match.group(1).strip().rstrip(' ,;')
+            # Historical alias records often list two names joined by "hay";
+            # keep the full literal phrase as one answer, without rewriting it.
             pool = [value for value in alternatives if norm(value) not in norm(quote)]
             if len(pool) >= 3:
                 return {'topic': topic, 'question': question, 'answer': answer, 'distractors': pool}
@@ -128,6 +150,7 @@ HISTORICAL_QUESTIONS = (
     ('surface_condition', r'(?:dấu vết|tình trạng|bề mặt)[^?]{0,35}(?:nào|gì|ra sao)'),
     ('culture', r'văn hóa (?:nào|gì)|thuộc (?:nền )?văn hóa'),
     ('color', r'màu (?:sắc )?(?:nào|gì)'),
+    ('age_dating', r'niên đại|thời gian nào|khoảng bao nhiêu năm|thế kỷ nào|bao nhiêu năm'),
 )
 
 
@@ -147,7 +170,8 @@ def question_guidance(name, quote):
         stems['shape']=f'Theo tư liệu, miệng của {name} có đặc điểm gì?'
     patterns = {
         'purpose':r'(?:dùng|sử dụng) (?:để|làm)\s+(.+?)[.!?]*$',
-        'material':r'(?:(?:chất liệu|vật liệu)\s*(?:là|:)|(?:làm|chế tác)\s+(?:từ|bằng))\s*(.+?)[.!?]*$',
+        'material':r'(?:(?:chất liệu|vật liệu)\s*(?:là|:)|(?:làm|chế tác)\s+(?:từ|bằng))\s*(.+?)'
+            r'(?=\s+(?:được\s+)?(?:dùng|sử dụng|có|gồm|và|nhưng|trong|theo)\b|[,;.!?]|$)',
         'technique':r'(?:kỹ thuật|phương pháp)\s+(.+?)[.!?]*$',
         'decoration':r'(?:hoa văn|họa tiết)\s+(.+?)[.!?]*$',
         'shape':r'\b(loe rộng|hình bán nguyệt|hình chữ nhật|hình bầu dục|hình trụ dài|hình trụ|hình cầu|hình hộp|hình nón|hình vuông|hình tròn|dáng tròn)\b',
@@ -168,6 +192,15 @@ def question_guidance(name, quote):
     # Never constrain distractors when no answer span was extracted: forcing a
     # shape/material distractor pool on an unconstrained answer rejects valid drafts.
     return {'topic':topic,'question':stems.get(topic),'answer':answer,'distractors':pool if (answer and len(pool)>=3) else []}
+
+
+# For common, explicitly extractable archaeological facts, asking the model to
+# restate a fixed question only adds latency and creates another rejection path.
+# The answer and evidence still come verbatim from the reviewed source, and the
+# normal draft and diversity validators still run before a question is accepted.
+DETERMINISTIC_HISTORICAL_TOPICS = {
+    'discoverers', 'discovery_year', 'site_alias', 'site_length', 'site_area', 'site_elevation',
+}
 
 
 def validate_language(candidate, source, name):

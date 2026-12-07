@@ -174,6 +174,29 @@ Ngày nay, những chiếc ấm gốm hình chim phượng mang giá trị lịc
         self.assertEqual(answers, {'gốm hoa lam', 'tuyến thương mại hàng hải quốc tế', 'chim phượng',
                                    'tàu cổ cù lao chàm', 'công chúng trong nước và quốc tế'})
 
+    def test_go_cat_structured_facts_make_five_questions_without_sequential_llm_calls(self):
+        source = ('Di tích khảo cổ Gò Cát nằm ở phường Bình Trưng Đông, quận 2 (nay là thành phố Thủ Đức), '
+            'cách trung tâm Thành phố Hồ Chí Minh khoảng 8 km về hướng đông. '
+            'Di tích được hai chuyên gia khảo cổ là ông Đặng Văn Thắng và ông Trần Hữu Mỹ phát hiện năm 1985. '
+            'Di tích Gò Cát nằm trên một gò cát hay giồng cát, còn gọi là Gò Quéo hay Giồng Quéo. '
+            'Gò cao hơn mặt ruộng khoảng 1m, ở độ cao khoảng 3m so với mực nước biển. '
+            'Gò Cát dài khoảng 800m theo hướng Đông Tây. Diện tích khảo cổ khoảng 2ha. '
+            'Tư liệu khai quật cho thấy nơi đây thuộc truyền thống văn hóa Đồng Nai, giai đoạn di tích khảo cổ Đốc Chùa.')
+
+        class NeverCallModel:
+            lock = threading.Lock()
+            def generate_json(self, *args, **kwargs):
+                raise AssertionError('Structured historical facts should not spend one model call per question')
+
+        result = generate_quiz_set(NeverCallModel(), 'Di tích khảo cổ Gò Cát', source, 'easy', [], 5)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['generatedCount'], 5)
+        self.assertEqual(result['distinctEvidenceCount'], 5)
+        self.assertEqual(len({item['evidenceQuote'] for item in result['questions']}), 5)
+        for item in result['questions']:
+            self.assertEqual(len(item['options']), 4)
+            self.assertIn(item['options'][item['correctIndex']].casefold(), item['evidenceQuote'].casefold())
+
     def test_no_server_question_is_filled_when_model_returns_empty_json(self):
         class EmptyModel(ScriptedEngine):
             def generate_json(self,prompt,validator,**kwargs):
@@ -296,6 +319,82 @@ Ngày nay, những chiếc ấm gốm hình chim phượng mang giá trị lịc
         en_result=translator.translate_quiz_set(NAME,SOURCE,vi_result['questions'],[],1)
         self.assertTrue(en_result['complete'])
         self.assertEqual(len(set(en_result['questions'][0]['options'])),4)
+
+    def test_word_boundary_prevents_da_distractor_colliding_with_danh(self):
+        quote='Ngư dân thường đánh bắt dọc ven biển bằng thuyền buồm.'
+        payload=json.dumps({
+            'question':'Theo tư liệu, ngư dân thường đánh bắt ở khu vực nào?',
+            'options':['Ven biển','Đá','Núi cao','Sa mạc'],
+            'correctIndex':0,
+        },ensure_ascii=False)
+        result,index=validate_indexed_question(payload,quote,[quote],0,[],'Thuyền cổ')
+        self.assertEqual(index,0)
+        self.assertEqual(result['correctIndex'],0)
+        self.assertEqual(result['options'][0],'Ven biển')
+
+        quote_num='Tháp cổ có chiều cao khoảng 21 m nhìn ra sông.'
+        payload_num=json.dumps({
+            'question':'Theo tư liệu, tháp cổ có chiều cao khoảng bao nhiêu?',
+            'options':['21 m','1 m','5 m','8 m'],
+            'correctIndex':0,
+        },ensure_ascii=False)
+        result_num,_=validate_indexed_question(payload_num,quote_num,[quote_num],0,[],'Tháp cổ')
+        self.assertEqual(result_num['correctIndex'],0)
+        self.assertEqual(result_num['options'][0],'21 m')
+
+    def test_unconstrained_fallback_accepts_minor_paraphrase_and_rejects_fabricated_numbers(self):
+        quote='Hiện vật góp phần phản ánh tinh thần sáng tạo, sự đoàn kết và vai trò của lực lượng thanh niên trong phong trào đấu tranh cách mạng của nhân dân Sài Gòn – Gia Định.'
+        good=json.dumps({
+            'question':'Hiện vật phản ánh điều gì trong phong trào đấu tranh cách mạng?',
+            'options':[
+                'Tinh thần sáng tạo, sự đoàn kết và vai trò của lực lượng thanh niên.',
+                'Kỹ thuật đúc đồng thời cổ đại',
+                'Hoạt động giao thương hàng hải quốc tế',
+                'Nghệ thuật điêu khắc đá thời phong kiến',
+            ],
+            'correctIndex':0,
+        },ensure_ascii=False)
+        result,_=validate_indexed_question(good,quote,[quote],0,[],'Mõ tre')
+        self.assertEqual(result['correctIndex'],0)
+
+        paraphrased=json.dumps({
+            'question':'Hiện vật thể hiện vai trò của lực lượng nào tại Sài Gòn – Gia Định?',
+            'options':[
+                'Tinh thần sáng tạo và đoàn kết của thanh niên',
+                'Kỹ thuật đúc đồng thời cổ đại',
+                'Hoạt động giao thương hàng hải quốc tế',
+                'Nghệ thuật điêu khắc đá thời phong kiến',
+            ],
+            'correctIndex':0,
+        },ensure_ascii=False)
+        result2,_=validate_indexed_question(paraphrased,quote,[quote],0,[],'Mõ tre')
+        self.assertEqual(result2['correctIndex'],0)
+
+        fabricated_number=json.dumps({
+            'question':'Hiện vật phản ánh phong trào năm 1945 như thế nào?',
+            'options':[
+                'Tinh thần sáng tạo, sự đoàn kết và vai trò của lực lượng thanh niên',
+                'Kỹ thuật đúc đồng thời cổ đại',
+                'Hoạt động giao thương hàng hải quốc tế',
+                'Nghệ thuật điêu khắc đá thời phong kiến',
+            ],
+            'correctIndex':0,
+        },ensure_ascii=False)
+        with self.assertRaises(CandidateFailure) as ctx:
+            validate_indexed_question(fabricated_number,quote,[quote],0,[],'Mõ tre')
+        self.assertEqual(ctx.exception.code,'grounding')
+
+    def test_go_cat_extracts_culture_and_age_dating_facts(self):
+        q1='Về niên đại, di tích Gò Cát tương đương giai đoạn di tích khảo cổ Dốc Chùa trong truyền thống văn hóa Đồng Nai, cách ngày nay khoảng 3000 năm.'
+        q2='Niên đại nhiệt phát quang của gốm Gò Cát khoảng 3020 ± 604 BP và 1100 ± 220 BP.'
+        g1=question_guidance('Di tích khảo cổ Gò Cát',q1)
+        g2=question_guidance('Di tích khảo cổ Gò Cát',q2)
+        self.assertEqual(g1['topic'],'culture')
+        self.assertEqual(g1['answer'],'văn hóa Đồng Nai')
+        self.assertGreaterEqual(len(g1['distractors']),3)
+        self.assertEqual(g2['topic'],'age_dating')
+        self.assertEqual(g2['answer'],'khoảng 3020 ± 604 BP')
+        self.assertGreaterEqual(len(g2['distractors']),3)
 
 
 if __name__=='__main__':

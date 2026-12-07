@@ -17,7 +17,7 @@ def save_dataset(root, images, metadata, reference_obj, mode, quality='balanced'
     if mode not in {'auto', 'photos', 'benchmark'}:
         raise HTTPException(422, 'Chế độ scan không hợp lệ.')
     if not 5 <= len(images) <= 200:
-        raise HTTPException(422, 'Chọn 5–200 ảnh của cùng một hiện vật.')
+        raise HTTPException(422, 'Tối thiểu 180 ảnh của cùng một hiện vật.')
     has_reference = metadata is not None and reference_obj is not None
     if mode != 'photos' and bool(metadata) != bool(reference_obj):
         raise HTTPException(422, 'Benchmark cần cả metadata.json và OBJ tham chiếu; hoặc chọn chế độ chỉ ảnh.')

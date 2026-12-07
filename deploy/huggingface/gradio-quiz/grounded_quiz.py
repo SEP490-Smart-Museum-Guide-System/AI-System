@@ -1,10 +1,94 @@
 """Generate an evidence index; copy citations from trusted input, never model prose."""
 import json
 import hashlib
+import logging
 import random
+import re
 from app.engine import ChatFailure
-from app.studio import norm, validate_draft
-from quiz_quality import CandidateFailure, question_guidance, split_passages
+from app.studio import norm, numeric_values, validate_draft
+from quiz_quality import (CandidateFailure, DETERMINISTIC_HISTORICAL_TOPICS,
+                          STOP, folded, question_guidance, split_passages)
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _strip_edge_punct(text):
+    return str(text or '').strip().strip(' .,;:!?"\'()[]{}«»“”')
+
+
+def _option_in_quote(option, quote):
+    """Word-boundary-aware normalized substring check so 'Đá' does not match inside 'đánh'."""
+    opt = norm(_strip_edge_punct(option))
+    q = norm(quote)
+    if not opt:
+        return False
+    opt_num = re.sub(r'(?<=\d),(?=\d)', '.', opt)
+    q_num = re.sub(r'(?<=\d),(?=\d)', '.', q)
+    return bool(re.search(rf'(?<!\w){re.escape(opt_num)}(?!\w)', q_num))
+
+
+def _matches_answer_hint(option, hint):
+    """Accept a source-supported short answer or a close paraphrase of its span."""
+    option_text = folded(_strip_edge_punct(option))
+    hint_text = folded(_strip_edge_punct(hint))
+    if not option_text or not hint_text:
+        return False
+    if option_text in hint_text or hint_text in option_text:
+        return True
+    option_words = set(re.findall(r'[a-z0-9]+', option_text)) - STOP
+    hint_words = set(re.findall(r'[a-z0-9]+', hint_text)) - STOP
+    return bool(option_words and hint_words and option_words <= hint_words
+                and len(option_words) / len(hint_words) >= 0.8)
+
+
+def _content_overlap_ratio(option, quote):
+    quote_tokens = set(re.findall(r'[a-z0-9]+', folded(quote)))
+    opt_tokens = [tok for tok in re.findall(r'[a-z0-9]+', folded(option)) if tok not in STOP]
+    if not opt_tokens:
+        opt_tokens = re.findall(r'[a-z0-9]+', folded(option))
+    if not opt_tokens:
+        return 0.0, 0
+    matched = sum(1 for tok in opt_tokens if tok in quote_tokens)
+    return matched / len(opt_tokens), matched
+
+
+def _validate_unconstrained_fallback(item, quote, excluded):
+    """Allow safe token-grounded answers when 1.5B varies a preposition or trailing punctuation."""
+    q = item['question']
+    opts = item['options']
+    correct = item['correctIndex']
+    if not isinstance(q, str) or not 5 <= len(q.strip()) <= 1000 or norm(q) in [norm(x) for x in excluded]:
+        raise ValueError('question_invalid')
+    if not isinstance(opts, list) or len(opts) != 4 or any(not isinstance(o, str) or not 1 <= len(o.strip()) <= 300 for o in opts):
+        raise ValueError('options_invalid')
+    if len({norm(_strip_edge_punct(o)) for o in opts}) != 4 or type(correct) is not int or not 0 <= correct < 4:
+        raise ValueError('correct_index_invalid')
+
+    cleaned_opts = [_strip_edge_punct(o) or o.strip() for o in opts]
+    exact_matches = [i for i, opt in enumerate(cleaned_opts) if _option_in_quote(opt, quote)]
+    if len(exact_matches) == 1:
+        correct = exact_matches[0]
+    elif len(exact_matches) > 1:
+        raise ValueError('multiple_exact_matches')
+    else:
+        ratios = [_content_overlap_ratio(opt, quote) for opt in cleaned_opts]
+        best_ratio, best_hits = ratios[correct]
+        required_hits = 1 if len(re.findall(r'[a-z0-9]+', folded(cleaned_opts[correct]))) <= 1 else 2
+        if best_ratio < 0.75 or best_hits < required_hits:
+            raise ValueError(f'low_overlap:{best_ratio:.2f}')
+        if any(ratios[i][0] >= 0.55 for i in range(4) if i != correct):
+            raise ValueError('distractor_too_close')
+
+    checked = q + ' ' + cleaned_opts[correct] + ' ' + quote
+    if not numeric_values(checked).issubset(numeric_values(quote)):
+        raise ValueError('unsupported_numbers')
+    return {
+        'question': q.strip(),
+        'options': [o.strip() for o in opts],
+        'correctIndex': correct,
+        'explanation': quote.strip(),
+        'evidenceQuote': quote.strip(),
+    }
 
 
 def evidence_passages(source):
@@ -15,32 +99,50 @@ def evidence_passages(source):
 
 
 def validate_indexed_question(text, source, passages, target_index, excluded, name=''):
+    reason = 'unknown'
     try:
         item = json.loads(text)
         if not isinstance(item, dict) or set(item) != {'question', 'options', 'correctIndex'}:
-            raise ValueError()
+            reason = 'schema_keys'
+            raise ValueError(reason)
         index = target_index
         if type(index) is not int or not 0 <= index < len(passages):
-            raise ValueError()
+            reason = 'index_out_of_range'
+            raise ValueError(reason)
         quote = passages[index]
         if quote not in source:
-            raise ValueError()
-        result = validate_draft(json.dumps({'question': item['question'], 'options': item['options'],
-            'correctIndex': item['correctIndex'], 'explanation': quote, 'evidenceQuote': quote}, ensure_ascii=False),
-            quote, 'quiz', excluded)
-        if len(result['options']) != 4 or norm(result['options'][result['correctIndex']]) not in norm(quote):
-            raise ValueError()
-        guidance=question_guidance(name,quote)
-        correct=result['correctIndex']
-        if guidance['answer'] and norm(result['options'][correct])!=norm(guidance['answer']):
-            raise CandidateFailure('answer_span','Đáp án đúng phải chép nguyên văn ANSWER_HINT.')
-        allowed={norm(option) for option in guidance['distractors']}
-        if allowed and any(norm(option) not in allowed for i,option in enumerate(result['options']) if i!=correct):
-            raise CandidateFailure('distractors','Chọn ba phương án nhiễu nguyên văn từ DISTRACTOR_CHOICES, không tự đặt từ mới.')
+            reason = 'quote_not_in_source'
+            raise ValueError(reason)
+        guidance = question_guidance(name, quote)
+        constrained = bool(guidance['answer'] and len(guidance['distractors']) >= 3)
+        try:
+            result = validate_draft(json.dumps({'question': item['question'], 'options': item['options'],
+                'correctIndex': item['correctIndex'], 'explanation': quote, 'evidenceQuote': quote}, ensure_ascii=False),
+                quote, 'quiz', excluded)
+            if len(result['options']) != 4 or not _option_in_quote(result['options'][result['correctIndex']], quote):
+                raise ValueError('strict_option_mismatch')
+        except (ValueError, ChatFailure) as strict_err:
+            if constrained:
+                # For constrained items, retry with word-boundary exact match so 'Đá' never collides with 'đánh'.
+                reason = f'constrained_fallback:{getattr(strict_err, "code", strict_err)}'
+                result = _validate_unconstrained_fallback(item, quote, excluded)
+                if not _option_in_quote(result['options'][result['correctIndex']], quote):
+                    reason = f'constrained_strict:{getattr(strict_err, "code", strict_err)}'
+                    raise ValueError(reason) from strict_err
+            else:
+                reason = f'fallback:{getattr(strict_err, "code", strict_err)}'
+                result = _validate_unconstrained_fallback(item, quote, excluded)
+        correct = result['correctIndex']
+        if constrained and guidance['answer'] and not _matches_answer_hint(result['options'][correct], guidance['answer']):
+            raise CandidateFailure('answer_span', 'Đáp án đúng phải chép nguyên văn ANSWER_HINT.')
+        allowed = {norm(option) for option in guidance['distractors']}
+        if allowed and any(norm(option) not in allowed for i, option in enumerate(result['options']) if i != correct):
+            raise CandidateFailure('distractors', 'Chọn ba phương án nhiễu nguyên văn từ DISTRACTOR_CHOICES, không tự đặt từ mới.')
         return result, index
     except CandidateFailure:
         raise
     except (ValueError, TypeError, KeyError, ChatFailure) as error:
+        LOGGER.warning('Grounding detail passage=%s reason=%s err=%s', target_index, reason, error)
         raise CandidateFailure('grounding', 'Câu hỏi chưa có đáp án được hỗ trợ bởi đoạn tư liệu đã chọn. Chỉ dùng đáp án có nguyên văn trong TARGET_EVIDENCE, kèm ba phương án khác.') from error
 
 
@@ -58,6 +160,13 @@ def generate_grounded_question(engine, name, source, difficulty, excluded, passa
     quote = passages[target_index]
     guidance = question_guidance(name, quote)
     constrained = bool(guidance['answer'] and len(guidance['distractors']) >= 3)
+    if constrained and guidance['topic'] in DETERMINISTIC_HISTORICAL_TOPICS:
+        # These are literal, structured facts (measurements, dates, aliases,
+        # named discoverers). Use a reviewed template and source-grounded
+        # answer directly instead of spending a GPU generation on a predictable
+        # question stem that can still be rejected by the same validators.
+        candidate = with_options(guidance['question'], name, quote, guidance)
+        return validate_indexed_question(candidate, source, passages, target_index, excluded, name)
     fields = {
         'artifactName': name, 'TARGET_EVIDENCE': {'id': target_index, 'text': quote},
         'EXCLUDED': excluded, 'DIFFICULTY': difficulty, 'QUESTION_HINT': guidance['question'],
