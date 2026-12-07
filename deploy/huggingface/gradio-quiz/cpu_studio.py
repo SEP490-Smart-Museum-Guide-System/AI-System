@@ -2,6 +2,7 @@
 import logging
 import threading
 import time
+from collections import deque
 
 from huggingface_hub import snapshot_download
 
@@ -17,6 +18,7 @@ NARRATION_REVISION = '2bdfea4417ee390519508a6bc7dfbc36f3572981'
 # BE/frontend requests time out at 240s; a 60s queue wait plus the 170s CPU
 # inference budget leaves a small response margin for the active request.
 CPU_SLOT_WAIT_SECONDS = 60
+MAX_CPU_QUEUE_WAITERS = 8
 
 
 class CpuStudio:
@@ -25,7 +27,9 @@ class CpuStudio:
         self._narration_loader = loader or self._load_narration
         self._engine = None
         self._narration_engine = None
-        self._slot = threading.Lock()
+        self._queue_condition = threading.Condition()
+        self._waiters = deque()
+        self._active = False
 
     @staticmethod
     def _load():
@@ -60,16 +64,42 @@ class CpuStudio:
     def ready(self):
         return self._engine is not None or self._narration_engine is not None
 
-    def generate(self, body, count=None):
+    def _acquire_slot(self, mode):
         queued_at = time.monotonic()
-        if not self._slot.acquire(timeout=CPU_SLOT_WAIT_SECONDS):
-            LOGGER.warning('CPU draft queue timed out mode=%s waitSeconds=%d', body.mode, CPU_SLOT_WAIT_SECONDS)
-            error = ChatFailure('Model CPU đang bận. Lượt này đã chờ nhưng chưa được xử lý; hệ thống sẽ thử lại tự động.', 503)
-            error.code = 'CPU_STUDIO_BUSY'
-            raise error
+        ticket = object()
+        with self._queue_condition:
+            if len(self._waiters) >= MAX_CPU_QUEUE_WAITERS:
+                LOGGER.warning('CPU draft queue full mode=%s waiters=%d', mode, len(self._waiters))
+                error = ChatFailure('Model CPU đang bận và hàng đợi đã đầy. Hệ thống sẽ thử lại tự động.', 503)
+                error.code = 'CPU_STUDIO_BUSY'
+                raise error
+            self._waiters.append(ticket)
+            deadline = queued_at + CPU_SLOT_WAIT_SECONDS
+            while self._active or self._waiters[0] is not ticket:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._waiters.remove(ticket)
+                    self._queue_condition.notify_all()
+                    LOGGER.warning('CPU draft queue timed out mode=%s waiters=%d', mode, len(self._waiters))
+                    error = ChatFailure('Model CPU đang bận. Lượt chưa tới hạn xử lý; hệ thống sẽ thử lại tự động.', 503)
+                    error.code = 'CPU_STUDIO_BUSY'
+                    raise error
+                self._queue_condition.wait(remaining)
+            self._waiters.popleft()
+            self._active = True
+            waited = time.monotonic() - queued_at
+            LOGGER.warning('CPU draft dequeued mode=%s waitSeconds=%.1f waiters=%d', mode, waited, len(self._waiters))
+            return waited
+
+    def _release_slot(self):
+        with self._queue_condition:
+            self._active = False
+            self._queue_condition.notify_all()
+
+    def generate(self, body, count=None):
+        queue_wait = self._acquire_slot(body.mode)
         started = time.monotonic()
-        LOGGER.warning('CPU draft started mode=%s sourceChars=%d queueWaitSeconds=%.1f',
-                       body.mode, len(body.sourceText), started - queued_at)
+        LOGGER.warning('CPU draft started mode=%s sourceChars=%d queueWaitSeconds=%.1f', body.mode, len(body.sourceText), queue_wait)
         try:
             attribute = '_narration_engine' if body.mode == 'narration' else '_engine'
             engine = getattr(self, attribute)
@@ -95,4 +125,4 @@ class CpuStudio:
             raise
         finally:
             LOGGER.warning('CPU draft finished mode=%s seconds=%.1f', body.mode, time.monotonic() - started)
-            self._slot.release()
+            self._release_slot()
