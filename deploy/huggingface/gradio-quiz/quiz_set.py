@@ -40,39 +40,53 @@ def _english_stem(name, quote):
 
 
 def _translate_candidates(bounded, name, candidates, excluded):
-    """Translate validated Vietnamese questions to English, batching first to cut LLM calls."""
+    """Translate validated Vietnamese questions to English in small 2-item chunks for 1.5B reliability."""
     if not candidates:
         return [], None
     stems = [_english_stem(name, item['evidenceQuote']) for item in candidates]
-    if len(candidates) >= 2:
-        if not bounded.lock.acquire(timeout=10):
-            raise ChatFailure('Model đang bận. Vui lòng thử lại.', 503)
-        try:
-            return batch_english_questions(bounded, candidates, excluded, stems=stems), None
-        except ChatFailure as error:
-            logging.getLogger(__name__).warning('Batch EN translation fallback: code=%s status=%s',
-                getattr(error, 'code', error.status), error.status)
-            if error.status != 502:
-                return [], error
-        finally:
-            bounded.lock.release()
-
     translated, last_error = [], None
-    for item, stem in zip(candidates, stems):
-        previous = [*excluded, *(q['question'] for q in translated)]
-        if not bounded.lock.acquire(timeout=10):
-            last_error = ChatFailure('Model đang bận. Vui lòng thử lại.', 503)
-            break
-        try:
-            translated.append(english_question(bounded, item, previous, question_stem=stem))
-        except ChatFailure as error:
-            last_error = error
-            logging.getLogger(__name__).warning('Single EN translation rejected: code=%s',
-                getattr(error, 'code', error.status))
-            if error.status != 502:
+    # Qwen2.5-1.5B reliably emits 2-item JSON arrays; 5-item arrays risk syntax errors and fallback waste.
+    chunk_size = 2
+    for offset in range(0, len(candidates), chunk_size):
+        chunk = candidates[offset:offset + chunk_size]
+        chunk_stems = stems[offset:offset + chunk_size]
+        previous_all = [*excluded, *(q['question'] for q in translated)]
+        if len(chunk) >= 2:
+            if not bounded.lock.acquire(timeout=10):
+                last_error = ChatFailure('Model đang bận. Vui lòng thử lại.', 503)
                 break
-        finally:
-            bounded.lock.release()
+            try:
+                translated.extend(batch_english_questions(bounded, chunk, previous_all, stems=chunk_stems))
+                continue
+            except ChatFailure as error:
+                logging.getLogger(__name__).warning('Batch EN translation fallback: code=%s status=%s',
+                    getattr(error, 'code', error.status), error.status)
+                if error.status != 502:
+                    last_error = error
+                    break
+            finally:
+                bounded.lock.release()
+
+        fatal = False
+        for item, stem in zip(chunk, chunk_stems):
+            previous = [*excluded, *(q['question'] for q in translated)]
+            if not bounded.lock.acquire(timeout=10):
+                last_error = ChatFailure('Model đang bận. Vui lòng thử lại.', 503)
+                fatal = True
+                break
+            try:
+                translated.append(english_question(bounded, item, previous, question_stem=stem))
+            except ChatFailure as error:
+                last_error = error
+                logging.getLogger(__name__).warning('Single EN translation rejected: code=%s',
+                    getattr(error, 'code', error.status))
+                if error.status != 502:
+                    fatal = True
+                    break
+            finally:
+                bounded.lock.release()
+        if fatal:
+            break
     return translated, last_error
 
 

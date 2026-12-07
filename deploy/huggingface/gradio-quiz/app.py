@@ -36,12 +36,12 @@ def checked(name, source, difficulty, excluded_json='[]'):
     return name.strip(), source.strip(), difficulty, excluded
 
 
-@spaces.GPU(duration=lambda name, source, difficulty, excluded, count, language='vi', source_questions=None: 45 if (count == 1 or (language == 'en' and source_questions)) else 90)
+@spaces.GPU(duration=lambda name, source, difficulty, excluded, count, language='vi', source_questions=None: 45 if count == 1 else 90)
 def gpu_quiz(name, source, difficulty, excluded, count, language='vi', source_questions=None):
     try:
         return generate_quiz_set(ENGINE, name, source, difficulty, excluded, count,
                                  language=language, source_questions=source_questions,
-                                 budget_seconds=40 if (count == 1 or (language == 'en' and source_questions)) else 85)
+                                 budget_seconds=40 if count == 1 else 85)
     except ChatFailure as error:
         # Convert inside the worker: ZeroGPU otherwise discards custom error text.
         raise gr.Error(str(error)) from error

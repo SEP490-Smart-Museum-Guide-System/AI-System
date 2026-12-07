@@ -222,19 +222,22 @@ Ngày nay, những chiếc ấm gốm hình chim phượng mang giá trị lịc
         class BatchEngEngine:
             lock=threading.Lock()
             def generate_json(self,prompt,validator,**kwargs):
-                calls.append(kwargs.get('prefix'))
-                return validator(json.dumps({'items':[
-                    {'id':0,'question':'What was this object used for?','explanation':'The vessel was used to store water.',
-                     'option0':'Storing water','option1':'Weaving','option2':'Cooking','option3':'Writing'},
-                    {'id':1,'question':'What material is the object made of?','explanation':'The material of the object is terracotta.',
-                     'option0':'Terracotta','option1':'Wood','option2':'Glass','option3':'Iron'},
-                    {'id':2,'question':'How is the mouth of the object shaped?','explanation':'The mouth of the vessel is wide.',
-                     'option0':'Wide flare','option1':'Narrow','option2':'Flat','option3':'Pointed'},
-                ]}))
+                prefix=kwargs.get('prefix')
+                calls.append(prefix)
+                if prefix=='{"items":[':
+                    return validator(json.dumps({'items':[
+                        {'id':0,'question':'What was this object used for?','explanation':'The vessel was used to store water.',
+                         'option0':'Storing water','option1':'Weaving','option2':'Cooking','option3':'Writing'},
+                        {'id':1,'question':'What material is the object made of?','explanation':'The material of the object is terracotta.',
+                         'option0':'Terracotta','option1':'Wood','option2':'Glass','option3':'Iron'},
+                    ]}))
+                return validator(json.dumps(
+                    {'question':'How is the mouth of the object shaped?','explanation':'The mouth of the vessel is wide.',
+                     'option0':'Wide flare','option1':'Narrow','option2':'Flat','option3':'Pointed'}))
         en_result=generate_quiz_set(BatchEngEngine(),NAME,SOURCE,'easy',[],3,language='en',source_questions=vi_result['questions'])
         self.assertTrue(en_result['complete'])
         self.assertEqual(en_result['generatedCount'],3)
-        self.assertEqual(calls,['{"items":['])
+        self.assertEqual(calls,['{"items":[','{"question":'])
 
     def test_english_batch_falls_back_to_single_translation(self):
         vi_result=generate_quiz_set(ScriptedEngine(),NAME,SOURCE,'easy',[],3)
