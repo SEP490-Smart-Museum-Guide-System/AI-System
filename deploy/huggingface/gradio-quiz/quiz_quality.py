@@ -22,7 +22,7 @@ FACETS = (
     ('purpose', r'công dụng|mục đích|dùng để|được dùng|dùng làm|sử dụng để|sử dụng vào|để làm gì'),
     ('origin', r'xuất xứ|nguồn gốc|sản xuất tại|chế tác tại|đến từ|vùng nào'),
     ('location', r'trưng bày tại|lưu giữ tại|bảo quản tại|đang ở đâu'),
-    ('shape', r'hình dáng|hình dạng|miệng|thân|đáy|loe rộng|dáng tròn'),
+    ('shape', r'hình dáng|hình dạng|dạng hình|miệng|thân|đáy|loe rộng|dáng tròn|hình bán nguyệt|hình trụ|hình chữ nhật|hình bầu dục'),
 )
 STOP = set('la co duoc cua va nay do cac mot nhung hien vat nao gi nhu the bao nhieu de lam bang tu su dung viec khi thi ve voi ky thuat phuong phap chat lieu vat cong muc dich che tac tao loai cach hinh dang'.split())
 META = re.compile(r'^(?:đây là\s+)?(?:tư liệu giả lập|dữ liệu kiểm thử)|^không phải hồ sơ hiện vật thật|^lưu ý.*kiểm thử', re.I)
@@ -86,6 +86,13 @@ HISTORICAL_FACTS = (
     ('ceramic_type', r'\b(?:dòng|loại)\s+(gốm (?:hoa lam|men ngọc|hoa nâu|men trắng|men nâu|men rạn))\b',
      'Dòng gốm nào được nhấn mạnh trong tư liệu?',
      ('Gốm men ngọc', 'Gốm hoa nâu', 'Gốm men rạn', 'Gốm men trắng', 'Gốm men đen')),
+    ('owner_user', r'(?:từng được|được)\s+((?:ông|bà|đồng chí|anh hùng|chiến sĩ)\s+'
+     rf'(?-i:{CAPITALIZED_WORD}(?: {CAPITALIZED_WORD}){{1,4}}))',
+     'Theo tư liệu, hiện vật từng gắn liền với hoặc được ai sử dụng?',
+     ('Ông Trần Văn Minh', 'Bà Nguyễn Thị Hoa', 'Ông Lê Hoàng Nam', 'Bà Phạm Thị Lan')),
+    ('surface_condition', r'\b(?:dấu vết|tình trạng)\s+(nứt và mài mòn|mài mòn|oxy hóa|sứt mẻ|bạc màu|bong tróc)\b',
+     'Bề mặt hiện vật có dấu vết tình trạng nào theo thời gian?',
+     ('Phủ sơn mới hoàn toàn', 'Bọc nhựa tổng hợp', 'Mạ crôm sáng bóng', 'Đánh bóng công nghiệp')),
 )
 
 
@@ -106,6 +113,8 @@ HISTORICAL_QUESTIONS = (
     ('motif', r'(?:con vật|loài|linh vật|động vật|hình tượng) nào|hình (?:con |loài )?gì'),
     ('audience', r'công chúng nào|những ai|đối tượng nào|đến ai|tới ai|cho ai'),
     ('ceramic_type', r'(?:dòng|loại) gốm (?:nào|gì)'),
+    ('owner_user', r'(?:được ai|gắn (?:với|liền với) ai|ai (?:đã |từng )?sử dụng|của ai|người nào)'),
+    ('surface_condition', r'(?:dấu vết|tình trạng|bề mặt)[^?]{0,35}(?:nào|gì|ra sao)'),
 )
 
 
@@ -128,7 +137,7 @@ def question_guidance(name, quote):
         'material':r'(?:(?:chất liệu|vật liệu)\s*(?:là|:)|(?:làm|chế tác)\s+(?:từ|bằng))\s*(.+?)[.!?]*$',
         'technique':r'(?:kỹ thuật|phương pháp)\s+(.+?)[.!?]*$',
         'decoration':r'(?:hoa văn|họa tiết)\s+(.+?)[.!?]*$',
-        'shape':r'\b(loe rộng|hình trụ|hình cầu|hình hộp|hình nón|dáng tròn)\b',
+        'shape':r'\b(loe rộng|hình bán nguyệt|hình chữ nhật|hình bầu dục|hình trụ dài|hình trụ|hình cầu|hình hộp|hình nón|hình vuông|hình tròn|dáng tròn)\b',
     }
     match=re.search(patterns.get(topic,r'(?!)'),quote,re.I)
     answer=match.group(1).strip().rstrip('.!?') if match else None
@@ -139,11 +148,13 @@ def question_guidance(name, quote):
         'decoration':['Khắc nổi','In nổi','Đắp nổi','Dát vàng','Không trang trí'] if answer and 'khắc' in norm(answer)
             else ['Hình chim','Hình lá','Cánh sen','Sóng nước','Hình mặt trăng'],
         'shape':['Thu hẹp','Thẳng đứng','Khép kín','Bịt kín','Hình vuông'] if answer and 'loe' in norm(answer)
-            else ['Hình cầu','Hình hộp','Hình nón','Hình trụ','Hình chóp'],
+            else ['Hình cầu','Hình hộp','Hình nón','Hình trụ','Hình chóp','Hình vuông'],
     }
     pool=[value for value in pools.get(topic,[]) if norm(value) not in norm(quote)
         and (not answer or norm(value)!=norm(answer))]
-    return {'topic':topic,'question':stems.get(topic),'answer':answer,'distractors':pool if len(pool)>=3 else []}
+    # Never constrain distractors when no answer span was extracted: forcing a
+    # shape/material distractor pool on an unconstrained answer rejects valid drafts.
+    return {'topic':topic,'question':stems.get(topic),'answer':answer,'distractors':pool if (answer and len(pool)>=3) else []}
 
 
 def validate_language(candidate, source, name):
