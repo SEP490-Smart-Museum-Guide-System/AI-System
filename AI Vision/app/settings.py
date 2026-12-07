@@ -21,4 +21,6 @@ MAX_REFERENCE_IMAGES_PER_ARTIFACT = int(
 )
 MIN_SIMILARITY = float(os.getenv("MIN_SIMILARITY", "0.72"))
 MIN_MARGIN = float(os.getenv("MIN_MARGIN", "0.04"))
+REFERENCE_CACHE_TTL_SECONDS = max(0.0, float(os.getenv("VISION_CACHE_TTL_SECONDS", "30")))
+DB_POOL_MAX_SIZE = max(1, int(os.getenv("AI_VISION_DB_POOL_MAX_SIZE", "4")))
 SERVICE_API_KEY = os.getenv("AI_SERVICE_API_KEY", "")

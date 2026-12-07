@@ -24,12 +24,17 @@ async def lifespan(_: FastAPI):
         raise RuntimeError("AI_SERVICE_API_KEY must be configured")
     store = ReferenceStore()
     store.initialize()
-    get_encoder()  # Load model before accepting traffic; first boot downloads weights.
+    encoder = get_encoder()  # Load model before accepting traffic; first boot downloads weights.
+    try:
+        store.list_embeddings(encoder.model_id)
+    except Exception:
+        LOGGER.warning("Initial reference embedding cache warmup skipped", exc_info=True)
     app.state.model_ready = True
     try:
         yield
     finally:
         app.state.model_ready = False
+        store.close()
 
 
 app = FastAPI(
