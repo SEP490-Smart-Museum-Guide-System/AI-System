@@ -23,9 +23,10 @@ MAX_CPU_QUEUE_WAITERS = 8
 
 
 class CpuStudio:
-    def __init__(self, loader=None):
+    def __init__(self, loader=None, translator=None):
         self._loader = loader or self._load
         self._narration_loader = loader or self._load_narration
+        self._translator = translator
         self._engine = None
         self._narration_engine = None
         self._queue_condition = threading.Condition()
@@ -117,7 +118,8 @@ class CpuStudio:
                 return generate_draft(engine, body)
             result = generate_quiz_set(engine, body.artifactName, body.sourceText, body.difficulty,
                                        body.excludeQuestions, count or 1, language=getattr(body, 'languageCode', 'vi'),
-                                       source_questions=getattr(body, 'sourceQuestions', None), budget_seconds=170)
+                                       source_questions=getattr(body, 'sourceQuestions', None),
+                                       translator=self._translator, budget_seconds=170)
             if count is not None:
                 return result
             if result.get('generatedCount') != 1 or not result.get('complete'):

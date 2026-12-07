@@ -263,6 +263,40 @@ Ngày nay, những chiếc ấm gốm hình chim phượng mang giá trị lịc
         self.assertEqual(en_result['generatedCount'],3)
         self.assertEqual(calls,['{"items":[','{"question":','{"question":','{"question":'])
 
+    def test_dedicated_cpu_translator_translates_five_questions_with_zero_llm_calls(self):
+        from vi_en_translator import ViEnTranslator
+        vi_result=generate_quiz_set(ScriptedEngine(),NAME,SOURCE,'easy',[],5)
+        batch_calls=[]
+        class StubMT:
+            def translate_batch(self,texts):
+                batch_calls.append(len(texts))
+                return [f'EN: {t}' for t in texts]
+        translator=ViEnTranslator(loader=StubMT)
+        class NeverCallLLM:
+            lock=threading.Lock()
+            def generate_json(self,*args,**kwargs):
+                raise AssertionError('LLM should not be called when dedicated CPU translator succeeds')
+        en_result=generate_quiz_set(NeverCallLLM(),NAME,SOURCE,'easy',[],5,language='en',
+                                    source_questions=vi_result['questions'],translator=translator)
+        self.assertTrue(en_result['complete'])
+        self.assertEqual(en_result['generatedCount'],5)
+        self.assertEqual(len(batch_calls),1)
+        for vi_q,en_q in zip(vi_result['questions'],en_result['questions']):
+            self.assertEqual(en_q['correctIndex'],vi_q['correctIndex'])
+            self.assertEqual(en_q['evidenceQuote'],vi_q['evidenceQuote'])
+            self.assertEqual(len(set(en_q['options'])),4)
+
+    def test_dedicated_cpu_translator_deduplicates_collapsed_options(self):
+        from vi_en_translator import ViEnTranslator
+        vi_result=generate_quiz_set(ScriptedEngine(),NAME,SOURCE,'easy',[],1)
+        class CollapsingMT:
+            def translate_batch(self,texts):
+                return ['Same translation' for _ in texts]
+        translator=ViEnTranslator(loader=CollapsingMT)
+        en_result=translator.translate_quiz_set(NAME,SOURCE,vi_result['questions'],[],1)
+        self.assertTrue(en_result['complete'])
+        self.assertEqual(len(set(en_result['questions'][0]['options'])),4)
+
 
 if __name__=='__main__':
     unittest.main()

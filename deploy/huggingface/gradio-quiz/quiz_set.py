@@ -113,7 +113,7 @@ def _validated_source_questions(source_questions, source, count):
 
 
 def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, language='vi',
-                      source_questions=None, budget_seconds=85, clock=time.monotonic):
+                      source_questions=None, translator=None, budget_seconds=85, clock=time.monotonic):
     if type(count) is not int or count not in (1, 3, 5):
         raise ValueError('Chọn bộ 1, 3 hoặc 5 câu hỏi.')
     if language not in ('vi', 'en'):
@@ -124,18 +124,29 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
 
     # Fast path: translate already-grounded Vietnamese questions directly to English.
     if language == 'en' and source_questions:
-        validated_sources, _ = _validated_source_questions(source_questions, source, count)
-        if validated_sources:
-            translated, last_error = _translate_candidates(bounded, name, validated_sources, excluded)
-            questions.extend(translated)
-            used_evidence.extend(q['evidenceQuote'] for q in translated)
-            if len(questions) >= count:
-                return {
-                    'requestedCount': count, 'generatedCount': len(questions), 'complete': True,
-                    'isDraft': True, 'reviewRequired': True,
-                    'distinctEvidenceCount': len(set(used_evidence)),
-                    'questions': questions[:count], 'warnings': [],
-                }
+        if translator is not None:
+            try:
+                translated_set = translator.translate_quiz_set(name, source, source_questions, excluded, count)
+                if translated_set.get('complete'):
+                    return translated_set
+                questions.extend(translated_set.get('questions', []))
+                used_evidence.extend(q['evidenceQuote'] for q in questions)
+            except Exception as error:
+                logging.getLogger(__name__).warning('Dedicated translator fallback: %s', type(error).__name__)
+        if len(questions) < count:
+            validated_sources, _ = _validated_source_questions(source_questions, source, count)
+            remaining_sources = [q for q in validated_sources if q['evidenceQuote'] not in used_evidence]
+            if remaining_sources:
+                translated, last_error = _translate_candidates(bounded, name, remaining_sources, [*excluded, *(q['question'] for q in questions)])
+                questions.extend(translated)
+                used_evidence.extend(q['evidenceQuote'] for q in translated)
+                if len(questions) >= count:
+                    return {
+                        'requestedCount': count, 'generatedCount': len(questions[:count]), 'complete': True,
+                        'isDraft': True, 'reviewRequired': True,
+                        'distinctEvidenceCount': len(set(used_evidence)),
+                        'questions': questions[:count], 'warnings': [],
+                    }
 
     passages = evidence_passages(source)
     order = evidence_order(passages, name, excluded)
@@ -178,9 +189,16 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
 
     if language == 'en' and pending_vi:
         existing_en = [*excluded, *(q['question'] for q in questions)]
-        translated, trans_error = _translate_candidates(bounded, name, pending_vi, existing_en)
-        if trans_error is not None:
-            last_error = trans_error
+        translated = []
+        if translator is not None:
+            try:
+                translated = translator.translate_quiz_set(name, source, pending_vi, existing_en, len(pending_vi)).get('questions', [])
+            except Exception as error:
+                logging.getLogger(__name__).warning('Dedicated translator fallback on generated VI: %s', type(error).__name__)
+        if not translated:
+            translated, trans_error = _translate_candidates(bounded, name, pending_vi, existing_en)
+            if trans_error is not None:
+                last_error = trans_error
         questions.extend(translated)
         used_evidence.extend(q['evidenceQuote'] for q in translated)
 

@@ -1,6 +1,7 @@
 """Gradio ZeroGPU quiz/narration studio + authenticated REST bridge for BE."""
 import json
 import asyncio
+import logging
 import os
 import secrets
 from typing import Literal
@@ -14,10 +15,13 @@ from pytorch_engine import TorchQuizEngine, NARRATION_MODEL_ID, NARRATION_REVISI
 from quiz_set import generate_quiz_set
 from hf_queue import queued_result
 from cpu_studio import CpuStudio
+from vi_en_translator import ViEnTranslator
 
+LOGGER = logging.getLogger(__name__)
 ENGINE = TorchQuizEngine()  # CUDA placement at module scope, per ZeroGPU guidance.
 NARRATION_ENGINE = TorchQuizEngine(model_id=NARRATION_MODEL_ID, revision=NARRATION_REVISION)
-CPU_STUDIO = CpuStudio()
+TRANSLATOR = ViEnTranslator()
+CPU_STUDIO = CpuStudio(translator=TRANSLATOR)
 KEY = os.environ.get('AI_CHAT_SERVICE_KEY', '')
 DIFFICULTIES = ['easy', 'medium', 'hard']
 PORT = int(os.environ.get('GRADIO_SERVER_PORT', os.environ.get('PORT', '7860')))
@@ -41,6 +45,7 @@ def gpu_quiz(name, source, difficulty, excluded, count, language='vi', source_qu
     try:
         return generate_quiz_set(ENGINE, name, source, difficulty, excluded, count,
                                  language=language, source_questions=source_questions,
+                                 translator=TRANSLATOR,
                                  budget_seconds=40 if count == 1 else 85)
     except ChatFailure as error:
         # Convert inside the worker: ZeroGPU otherwise discards custom error text.
@@ -119,6 +124,7 @@ def ready():
     return {'status': 'ok', 'model_ready': True, 'model': 'Qwen2.5-1.5B-Instruct / PyTorch',
         'device': ENGINE.device, 'studio_modes': ['quiz', 'narration'],
         'cpu_fallback_enabled': True, 'cpu_model_loaded': CPU_STUDIO.ready,
+        'translator_model': TRANSLATOR.model_id, 'translator_ready': TRANSLATOR.ready,
         'narration_model': NARRATION_MODEL_ID,
         'note': 'Readiness does not guarantee available ZeroGPU quota.'}
 
@@ -166,10 +172,30 @@ async def queued_narration(body, x_service_key, ip_token=''):
                         headers={'X-AI-Error-Code': error.get('code', 'MODEL_DRAFT_REJECTED')})
 
 
+async def translate_quiz_on_cpu(body, response, count):
+    result = await asyncio.to_thread(
+        TRANSLATOR.translate_quiz_set,
+        body.artifactName.strip(),
+        body.sourceText.strip(),
+        body.sourceQuestions,
+        body.excludeQuestions,
+        count,
+    )
+    response.headers['X-AI-Runtime'] = 'cpu-translator'
+    return result
+
+
 @api.post('/api/v1/studio/drafts')
 async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_service_key: str = Header(default='')):
     if not KEY or not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
         raise HTTPException(401, 'Service key không hợp lệ.')
+    if body.mode == 'quiz' and body.languageCode == 'en' and body.sourceQuestions:
+        try:
+            translated = await translate_quiz_on_cpu(body, response, 1)
+            if translated.get('generatedCount') == 1 and translated.get('complete'):
+                return translated['questions'][0]
+        except Exception as error:
+            LOGGER.warning('CPU VI->EN single translator fallback: %s', type(error).__name__)
     if request.headers.get('x-ai-runtime-preference') == 'cpu':
         return await cpu_draft(body, response)
     try:
@@ -200,6 +226,11 @@ async def cpu_draft(body, response, count=None):
 async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Response, x_service_key: str = Header(default='')):
     if not KEY or not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
         raise HTTPException(401, 'Service key không hợp lệ.')
+    if body.mode == 'quiz' and body.languageCode == 'en' and body.sourceQuestions:
+        try:
+            return await translate_quiz_on_cpu(body, response, body.count)
+        except Exception as error:
+            LOGGER.warning('CPU VI->EN batch translator fallback: %s', type(error).__name__)
     if request.headers.get('x-ai-runtime-preference') == 'cpu':
         return await cpu_draft(body, response, body.count)
     try:

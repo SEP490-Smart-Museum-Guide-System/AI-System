@@ -9,3 +9,5 @@ safetensors==0.6.2
 urllib3==2.8.0
 numpy==2.2.6
 onnxruntime==1.23.2
+sentencepiece>=0.2.0
+sacremoses>=0.1.1
