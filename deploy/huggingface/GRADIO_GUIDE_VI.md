@@ -110,7 +110,7 @@ git push
 
 HF tự build lại khi nhận commit mới. Local contract test dùng đúng `spaces==0.51.3` và lệnh dependency có extras `gradio[oauth,mcp]` như build HF; kết quả được ghi riêng ở `gradio-hf-sdk-check-20261117.json`. Chưa coi việc sửa dependency là đã chạy thành công model trên HF.
 
-- `deploy/huggingface/gradio-quiz/`: Gradio 6.32.0, PyTorch Qwen2.5-1.5B-Instruct, ZeroGPU; khóa revision model. Giữ prompt và kiểm tra nguồn trong `AI Chat/app/studio.py`.
+- `deploy/huggingface/gradio-quiz/`: Gradio 6.32.0, Qwen3-4B-Instruct-2507 dùng chung cho quiz và narration trên ZeroGPU; revision model được khóa. Khi hết quota, quiz vẫn có ONNX CPU fallback Qwen2.5-1.5B. Giữ prompt và kiểm tra nguồn trong `AI Chat/app/studio.py`.
 - `deploy/huggingface/quiz/`: Docker ONNX CPU, dành cho tài khoản được phép tạo Docker Space. Không copy bộ này vào Space Gradio.
 - Các service local SMGS vẫn dùng ONNX; adapter PyTorch chỉ dùng cho Space này.
 

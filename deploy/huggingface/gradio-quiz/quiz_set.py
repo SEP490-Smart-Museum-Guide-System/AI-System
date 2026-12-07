@@ -40,12 +40,12 @@ def _english_stem(name, quote):
 
 
 def _translate_candidates(bounded, name, candidates, excluded):
-    """Translate validated Vietnamese questions to English in small 2-item chunks for 1.5B reliability."""
+    """Translate validated Vietnamese questions to English in small 2-item chunks for reliable JSON output."""
     if not candidates:
         return [], None
     stems = [_english_stem(name, item['evidenceQuote']) for item in candidates]
     translated, last_error = [], None
-    # Qwen2.5-1.5B reliably emits 2-item JSON arrays; 5-item arrays risk syntax errors and fallback waste.
+    # Keep batches small to reduce malformed JSON and avoid wasting the inference budget on retries.
     chunk_size = 2
     for offset in range(0, len(candidates), chunk_size):
         chunk = candidates[offset:offset + chunk_size]

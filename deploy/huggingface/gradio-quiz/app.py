@@ -11,7 +11,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from app.engine import ChatFailure
 from app.studio import generate_draft
-from pytorch_engine import TorchQuizEngine, NARRATION_MODEL_ID, NARRATION_REVISION
+from pytorch_engine import TorchQuizEngine, MODEL_ID, NARRATION_MODEL_ID, NARRATION_REVISION
 from quiz_set import generate_quiz_set
 from hf_queue import queued_result
 from cpu_studio import CpuStudio
@@ -19,7 +19,7 @@ from vi_en_translator import ViEnTranslator
 
 LOGGER = logging.getLogger(__name__)
 ENGINE = TorchQuizEngine()  # CUDA placement at module scope, per ZeroGPU guidance.
-NARRATION_ENGINE = TorchQuizEngine(model_id=NARRATION_MODEL_ID, revision=NARRATION_REVISION)
+NARRATION_ENGINE = ENGINE  # Quiz and narration share the same pinned 4B model instance.
 TRANSLATOR = ViEnTranslator()
 CPU_STUDIO = CpuStudio(translator=TRANSLATOR)
 KEY = os.environ.get('AI_CHAT_SERVICE_KEY', '')
@@ -121,7 +121,7 @@ api = FastAPI(title='SMGS Gradio quiz bridge')
 
 @api.get('/ready')
 def ready():
-    return {'status': 'ok', 'model_ready': True, 'model': 'Qwen2.5-1.5B-Instruct / PyTorch',
+    return {'status': 'ok', 'model_ready': True, 'model': f'{MODEL_ID.rsplit("/", 1)[-1]} / PyTorch',
         'device': ENGINE.device, 'studio_modes': ['quiz', 'narration'],
         'cpu_fallback_enabled': True, 'cpu_model_loaded': CPU_STUDIO.ready,
         'translator_model': TRANSLATOR.model_id, 'translator_ready': TRANSLATOR.ready,

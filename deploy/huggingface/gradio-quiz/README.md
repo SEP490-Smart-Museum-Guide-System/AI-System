@@ -13,10 +13,11 @@ startup_duration_timeout: 1h
 
 # SMGS Quiz — Gradio ZeroGPU
 
-Select ZeroGPU hardware in Space Settings. This variant uses the official
-Qwen/Qwen2.5-1.5B-Instruct PyTorch checkpoint (pinned revision), not the local
-ONNX CPU decoder. It reuses SMGS output validation with a Space-specific
-evidence-index prompt.
+Select ZeroGPU hardware in Space Settings. Quiz generation and narration share
+the official Qwen/Qwen3-4B-Instruct-2507 PyTorch checkpoint (pinned revision)
+and a single model instance. The quota fallback remains a separate, smaller
+Qwen2.5-1.5B ONNX CPU model. Both paths reuse SMGS output validation with a
+Space-specific evidence-index prompt.
 
 Hugging Face pins the supported `spaces` SDK in its build command. The requirement
 is deliberately unversioned here to avoid conflicting with that platform pin.
@@ -85,8 +86,9 @@ supplied artifact name as title and attaches up to three literal source excerpts
 ranked by overlap with the prose. This avoids JSON/citation-count generation errors;
 the BE response schema is unchanged. Overlap is not semantic verification.
 These checks do not prove historical accuracy; curator review is still required.
-Narration uses Qwen3-4B-Instruct-2507 with a separate prose prompt/decoder;
-quiz retains Qwen2.5-1.5B. Both GPU and ONNX revisions are pinned in their adapters.
+Quiz and narration use Qwen3-4B-Instruct-2507 on the GPU with their separate
+prompts/decoders. The quota fallback remains Qwen2.5-1.5B ONNX on CPU. Model
+revisions are pinned in their adapters.
 The Qwen3 ONNX export includes two external weight shards, downloaded lazily with
 the graph. Its first CPU request can take longer while downloading/loading.
 Quiz/chat defaults are unchanged. Total inference time remains bounded, including

@@ -7,10 +7,10 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, StoppingCriteria, StoppingCriteriaList
 from app.engine import ChatFailure
 
-MODEL_ID = 'Qwen/Qwen2.5-1.5B-Instruct'
-REVISION = '989aa7980e4cf806f80c7fef2b1adb7bc71aa306'
-NARRATION_MODEL_ID = 'Qwen/Qwen3-4B-Instruct-2507'
-NARRATION_REVISION = 'cdbee75f17c01a7cc42f958dc650907174af0554'
+MODEL_ID = 'Qwen/Qwen3-4B-Instruct-2507'
+REVISION = 'cdbee75f17c01a7cc42f958dc650907174af0554'
+NARRATION_MODEL_ID = MODEL_ID
+NARRATION_REVISION = REVISION
 LOGGER = logging.getLogger(__name__)
 
 
