@@ -68,6 +68,8 @@ class DraftRequest(BaseModel):
     tone: Literal['vivid', 'inspiring', 'academic'] = 'vivid'
     difficulty: Literal['easy', 'medium', 'hard'] = 'medium'
     excludeQuestions: list[str] = Field(default_factory=list, max_length=5)
+    sourceTitle: str | None = Field(default=None, max_length=200)
+    sourceNarration: str | None = Field(default=None, max_length=3500)
 
     @model_validator(mode='after')
     def check_source(self):

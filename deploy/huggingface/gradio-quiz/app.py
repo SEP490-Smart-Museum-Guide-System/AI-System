@@ -158,6 +158,8 @@ class QuizPayload(BaseModel):
     tone: Literal['vivid', 'inspiring', 'academic'] = 'vivid'
     excludeQuestions: list[str] = Field(default_factory=list, max_length=5)
     sourceQuestions: list[dict] = Field(default_factory=list, max_length=5)
+    sourceTitle: str | None = Field(default=None, max_length=200)
+    sourceNarration: str | None = Field(default=None, max_length=3500)
     count: Literal[1] = 1  # BE includes count on single quiz and narration requests.
 
 
@@ -197,6 +199,18 @@ async def translate_quiz_on_cpu(body, response, count):
         body.sourceQuestions,
         body.excludeQuestions,
         count,
+    )
+    response.headers['X-AI-Runtime'] = 'cpu-translator'
+    return result
+
+
+async def translate_narration_on_cpu(body, response):
+    result = await asyncio.to_thread(
+        TRANSLATOR.translate_narration,
+        body.artifactName.strip(),
+        body.sourceText.strip(),
+        source_title=body.sourceTitle,
+        source_narration=body.sourceNarration,
     )
     response.headers['X-AI-Runtime'] = 'cpu-translator'
     return result
@@ -244,6 +258,11 @@ async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_s
                 return translated['questions'][0]
         except Exception as error:
             LOGGER.warning('CPU VI->EN single translator fallback: %s', type(error).__name__)
+    if body.mode == 'narration' and body.languageCode == 'en':
+        try:
+            return await translate_narration_on_cpu(body, response)
+        except Exception as error:
+            LOGGER.warning('CPU VI->EN narration translator fallback: %s', type(error).__name__)
     if request.headers.get('x-ai-runtime-preference') == 'cpu':
         return await cpu_draft(body, response)
     if DEDICATED_GPU:

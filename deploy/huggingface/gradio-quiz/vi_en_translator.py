@@ -7,11 +7,12 @@ SMGS_TRANSLATE_MODEL_ID.
 import json
 import logging
 import os
+import re
 import threading
 import time
 
 from app.engine import ChatFailure
-from app.studio import norm, validate_draft
+from app.studio import narration_source, norm, require_english, validate_draft
 from quiz_quality import question_guidance
 
 LOGGER = logging.getLogger(__name__)
@@ -227,4 +228,76 @@ class ViEnTranslator:
             'distinctEvidenceCount': len({q['evidenceQuote'] for q in questions}),
             'questions': questions,
             'warnings': warnings,
+        }
+
+    def translate_narration(self, artifact_name, source_text, *, source_title=None, source_narration=None):
+        """Translate Vietnamese museum narration into English on CPU (zero GPU quota)."""
+        started = time.monotonic()
+        clean_source = (source_text or '').strip()
+        if len(clean_source) < 20:
+            raise ChatFailure('Cần tư liệu tối thiểu 20 ký tự để dịch thuyết minh.', 422)
+
+        vi_title = (source_title or artifact_name or '').strip()[:200]
+        raw_vi_narration = (source_narration or '').strip()
+        if not raw_vi_narration:
+            raw_vi_narration = narration_source(clean_source).strip()
+        if len(raw_vi_narration) < 20:
+            raise ChatFailure('Nội dung tiếng Việt quá ngắn để dịch sang tiếng Anh.', 422)
+
+        raw_paragraphs = [p.strip() for p in re.split(r'\n\s*\n+', raw_vi_narration) if p.strip()]
+        if not raw_paragraphs:
+            raw_paragraphs = [raw_vi_narration]
+
+        paragraph_sentences = []
+        to_translate = [vi_title] if vi_title else []
+        for para in raw_paragraphs:
+            # Split long paragraphs by sentence so MarianMT max_length=512 never truncates.
+            sentences = [s.strip() for s in re.split(r'(?<=[.!?…])\s+|\n+', para) if s.strip()]
+            if not sentences:
+                sentences = [para]
+            paragraph_sentences.append(sentences)
+            to_translate.extend(sentences)
+
+        mapping = self.translate_texts(to_translate)
+        translated_title = _clean_text(mapping.get(vi_title, vi_title))[:200] if vi_title else (artifact_name or '')[:200]
+        if not translated_title:
+            translated_title = vi_title[:200]
+
+        translated_paragraphs = []
+        for sentences in paragraph_sentences:
+            parts = []
+            for sent in sentences:
+                translated = ' '.join(str(mapping.get(sent, '')).split()).strip()
+                if translated:
+                    parts.append(translated)
+            if parts:
+                translated_paragraphs.append(' '.join(parts))
+
+        narration_en = '\n\n'.join(translated_paragraphs).strip()
+        if len(narration_en) > 3000:
+            narration_en = narration_en[:2997].rsplit(' ', 1)[0].rstrip(' ,;:') + '.'
+        if len(narration_en) < 20:
+            raise ChatFailure('Bản dịch thuyết minh tiếng Anh quá ngắn.', 502)
+        require_english(narration_en)
+
+        # Keep literal source spans (1-3 quotes) ranked by lexical overlap with the Vietnamese narration.
+        spans = [
+            s.strip()
+            for s in re.split(r'(?<=[.!?])\s+|\n+', clean_source)
+            if len(s.strip()) >= 6 and not re.search(r'kiểm (?:thử|tra) phần mềm|tư liệu giả lập', s, re.I)
+        ]
+        spans = [s[:300] for s in spans] or [clean_source[:300]]
+        vi_words = set(re.findall(r'\w{3,}', norm(raw_vi_narration)))
+        spans.sort(key=lambda s: len(vi_words.intersection(re.findall(r'\w{3,}', norm(s)))), reverse=True)
+        quotes = list(dict.fromkeys(spans))[:3]
+
+        elapsed = time.monotonic() - started
+        LOGGER.warning(
+            'VI->EN narration translation done chars=%d paragraphs=%d seconds=%.2f model=%s',
+            len(narration_en), len(translated_paragraphs), elapsed, self.model_id,
+        )
+        return {
+            'title': translated_title,
+            'narrationText': narration_en,
+            'evidenceQuotes': quotes,
         }

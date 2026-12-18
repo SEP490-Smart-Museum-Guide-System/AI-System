@@ -12,6 +12,7 @@ from app.engine import ChatFailure
 from grounded_quiz import evidence_passages, validate_indexed_question
 from quiz_quality import CandidateFailure, DiversityGuard, evidence_order, facet, question_guidance, questions_equivalent
 from quiz_set import generate_quiz_set
+from vi_en_translator import ViEnTranslator
 
 NAME='Bình gốm DEMO'
 FACTS=[
@@ -395,6 +396,37 @@ Ngày nay, những chiếc ấm gốm hình chim phượng mang giá trị lịc
         self.assertEqual(g2['topic'],'age_dating')
         self.assertEqual(g2['answer'],'khoảng 3020 ± 604 BP')
         self.assertGreaterEqual(len(g2['distractors']),3)
+
+    def test_dedicated_cpu_translator_translates_narration_preserving_paragraphs_and_quotes(self):
+        class FakeBackend:
+            def __init__(self):
+                self.calls = 0
+            def translate_batch(self, texts):
+                self.calls += 1
+                mapping = {
+                    'Bình gốm hoa nâu': 'Brown-glazed ceramic vase',
+                    'Bình gốm có hình dáng độc đáo từ thời Lý.': 'The ceramic vase features a unique shape from the Ly dynasty.',
+                    'Bình được chế tác thủ công với hoa văn khắc chìm tinh tế.': 'The vase was handcrafted with delicate incised patterns.',
+                }
+                return [mapping.get(t, f'This is an English translation of {t}') for t in texts]
+
+        fake = FakeBackend()
+        translator = ViEnTranslator(loader=lambda: fake)
+        source = 'Bình gốm hoa nâu thời Lý có dáng độc đáo. Hiện vật được chế tác thủ công với hoa văn khắc chìm.'
+        vi_narration = 'Bình gốm có hình dáng độc đáo từ thời Lý.\n\nBình được chế tác thủ công với hoa văn khắc chìm tinh tế.'
+        result = translator.translate_narration(
+            'Bình gốm hoa nâu',
+            source,
+            source_title='Bình gốm hoa nâu',
+            source_narration=vi_narration,
+        )
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(result['title'], 'Brown-glazed ceramic vase')
+        self.assertIn('\n\n', result['narrationText'])
+        self.assertIn('Ly dynasty', result['narrationText'])
+        self.assertIn('incised patterns', result['narrationText'])
+        self.assertTrue(1 <= len(result['evidenceQuotes']) <= 3)
+        self.assertTrue(all(q in source for q in result['evidenceQuotes']))
 
 
 if __name__=='__main__':
