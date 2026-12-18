@@ -303,9 +303,13 @@ async def cpu_draft(body, response, count=None):
 async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Response, x_service_key: str = Header(default='')):
     if not KEY or not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
         raise HTTPException(401, 'Service key không hợp lệ.')
+    partial_cpu_translation = None
     if body.mode == 'quiz' and body.languageCode == 'en' and body.sourceQuestions:
         try:
-            return await translate_quiz_on_cpu(body, response, body.count)
+            translated = await translate_quiz_on_cpu(body, response, body.count)
+            if translated.get('complete'):
+                return translated
+            partial_cpu_translation = translated
         except Exception as error:
             LOGGER.warning('CPU VI->EN batch translator fallback: %s', type(error).__name__)
     if request.headers.get('x-ai-runtime-preference') == 'cpu':
@@ -318,8 +322,17 @@ async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Respon
         return result
     except HTTPException as error:
         if (error.headers or {}).get('X-AI-Error-Code') not in {'HF_GPU_QUOTA', 'HF_GPU_DURATION'}:
+            if partial_cpu_translation is not None:
+                response.headers['X-AI-Runtime'] = 'cpu-translator'
+                return partial_cpu_translation
             raise
-    return await cpu_draft(body, response, body.count)
+    try:
+        return await cpu_draft(body, response, body.count)
+    except HTTPException:
+        if partial_cpu_translation is not None:
+            response.headers['X-AI-Runtime'] = 'cpu-translator'
+            return partial_cpu_translation
+        raise
 
 
 def launch(*, prevent_thread_lock=False):

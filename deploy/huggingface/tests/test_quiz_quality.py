@@ -428,6 +428,83 @@ Ngày nay, những chiếc ấm gốm hình chim phượng mang giá trị lịc
         self.assertTrue(1 <= len(result['evidenceQuotes']) <= 3)
         self.assertTrue(all(q in source for q in result['evidenceQuotes']))
 
+    def test_cpu_translator_keeps_paraphrased_and_cross_sentence_distractor_questions(self):
+        source = (
+            'Ấm gốm men ngọc có nắp là hiện vật gốm cổ Việt Nam có niên đại từ thế kỷ XIII đến thế kỷ XIV, '
+            'thuộc giai đoạn phát triển rực rỡ của nghệ thuật gốm thời Lý – Trần. '
+            'Hiện vật được chế tác từ gốm sành, trang trí hoa văn khắc chìm và phủ lớp men ngọc trong suốt. '
+            'Ấm có thân tròn, chân đế thấp, quai nhỏ và nắp có núm cầm. '
+            'Điểm nổi bật là vòi ấm được tạo hình đầu Makara – một linh vật thủy sinh trong thần thoại châu Á.'
+        )
+        vi_questions = [
+            {
+                # Cross-sentence distractor: 'Gốm sành' appears in sentence 2 while correct answer is in sentence 1.
+                'question': 'Ấm gốm men ngọc có nắp thuộc giai đoạn nghệ thuật gốm thời nào?',
+                'options': ['Thời Lý – Trần', 'Gốm sành', 'Thời nhà Nguyễn', 'Thời Đông Sơn'],
+                'correctIndex': 0,
+                'explanation': 'Ấm gốm men ngọc có nắp là hiện vật gốm cổ Việt Nam có niên đại từ thế kỷ XIII đến thế kỷ XIV, thuộc giai đoạn phát triển rực rỡ của nghệ thuật gốm thời Lý – Trần.',
+                'evidenceQuote': 'Ấm gốm men ngọc có nắp là hiện vật gốm cổ Việt Nam có niên đại từ thế kỷ XIII đến thế kỷ XIV, thuộc giai đoạn phát triển rực rỡ của nghệ thuật gốm thời Lý – Trần.',
+            },
+            {
+                # Paraphrased answer accepted by unconstrained fallback (token overlap >= 0.75).
+                'question': 'Vòi ấm được tạo hình đặc biệt như thế nào?',
+                'options': [
+                    'Đầu Makara, linh vật thủy sinh trong thần thoại châu Á',
+                    'Hình hoa sen nở bằng đồng nguyên khối',
+                    'Hình rồng uốn lượn bằng gỗ chạm khắc',
+                    'Hình chiếc lá trúc đơn giản không hoa văn',
+                ],
+                'correctIndex': 0,
+                'explanation': 'Điểm nổi bật là vòi ấm được tạo hình đầu Makara – một linh vật thủy sinh trong thần thoại châu Á.',
+                'evidenceQuote': 'Điểm nổi bật là vòi ấm được tạo hình đầu Makara – một linh vật thủy sinh trong thần thoại châu Á.',
+            },
+        ]
+
+        class FakeMT:
+            def translate_batch(self, texts):
+                return [f'EN translation of {t}' for t in texts]
+
+        translator = ViEnTranslator(loader=FakeMT)
+        result = translator.translate_quiz_set('Ấm gốm men ngọc có nắp', source, vi_questions, [], 2)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['generatedCount'], 2)
+
+    def test_cpu_translator_keeps_all_questions_when_english_stems_collide(self):
+        source = (
+            'Ấm có thân tròn và chân đế thấp. '
+            'Quai ấm uốn cong và thân thon dài.'
+        )
+        vi_questions = [
+            {
+                'question': 'Thân ấm có hình dáng thế nào?',
+                'options': ['Thân tròn', 'Thân vuông', 'Thân tam giác', 'Thân lục giác'],
+                'correctIndex': 0,
+                'explanation': 'Ấm có thân tròn và chân đế thấp.',
+                'evidenceQuote': 'Ấm có thân tròn và chân đế thấp.',
+            },
+            {
+                'question': 'Quai ấm có kiểu dáng ra sao?',
+                'options': ['Uốn cong', 'Thẳng đứng', 'Gấp khúc', 'Bản dẹt'],
+                'correctIndex': 0,
+                'explanation': 'Quai ấm uốn cong và thân thon dài.',
+                'evidenceQuote': 'Quai ấm uốn cong và thân thon dài.',
+            },
+        ]
+
+        class FakeMT:
+            def translate_batch(self, texts):
+                mapping = {
+                    'Thân ấm có hình dáng thế nào?': 'What shape is the body of the teapot?',
+                    'Quai ấm có kiểu dáng ra sao?': 'What shape is the handle of the teapot?',
+                }
+                return [mapping.get(t, f'EN: {t}') for t in texts]
+
+        translator = ViEnTranslator(loader=FakeMT)
+        result = translator.translate_quiz_set('Ấm gốm', source, vi_questions, [], 2)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['generatedCount'], 2)
+        self.assertEqual(len({q['question'] for q in result['questions']}), 2)
+
 
 if __name__=='__main__':
     unittest.main()

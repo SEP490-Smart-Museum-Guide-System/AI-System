@@ -1,10 +1,9 @@
 """Compose a bounded quiz set inside one GPU allocation, using SMGS validators."""
-import json
 import time
 import logging
 from app.engine import ChatFailure
-from app.studio import batch_english_questions, english_question, validate_draft
-from grounded_quiz import evidence_passages, generate_grounded_question
+from app.studio import batch_english_questions, english_question, norm
+from grounded_quiz import evidence_passages, generate_grounded_question, validate_source_question
 from quiz_quality import DiversityGuard, evidence_order, question_guidance
 
 
@@ -43,7 +42,16 @@ def _translate_candidates(bounded, name, candidates, excluded):
     """Translate validated Vietnamese questions to English in small 2-item chunks for reliable JSON output."""
     if not candidates:
         return [], None
-    stems = [_english_stem(name, item['evidenceQuote']) for item in candidates]
+    raw_stems = [_english_stem(name, item['evidenceQuote']) for item in candidates]
+    excluded_norm = {norm(x) for x in (excluded or [])}
+    stem_counts = {}
+    for s in raw_stems:
+        if s:
+            stem_counts[norm(s)] = stem_counts.get(norm(s), 0) + 1
+    stems = [
+        s if (s and stem_counts.get(norm(s), 0) == 1 and norm(s) not in excluded_norm) else None
+        for s in raw_stems
+    ]
     translated, last_error = [], None
     # Keep batches small to reduce malformed JSON and avoid wasting the inference budget on retries.
     chunk_size = 2
@@ -94,17 +102,8 @@ def _validated_source_questions(source_questions, source, count):
     validated = []
     seen_quotes = set()
     for raw in (source_questions or [])[:count]:
-        if not isinstance(raw, dict):
-            continue
-        candidate = {
-            'question': raw.get('question', ''),
-            'options': raw.get('options', []),
-            'correctIndex': raw.get('correctIndex', -1),
-            'explanation': raw.get('explanation') or raw.get('evidenceQuote', ''),
-            'evidenceQuote': raw.get('evidenceQuote', ''),
-        }
         try:
-            checked = validate_draft(json.dumps(candidate, ensure_ascii=False), source, 'quiz', [])
+            checked = validate_source_question(raw, source)
         except ChatFailure:
             continue
         validated.append(checked)

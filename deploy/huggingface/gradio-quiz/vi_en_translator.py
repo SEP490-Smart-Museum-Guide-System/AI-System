@@ -12,7 +12,8 @@ import threading
 import time
 
 from app.engine import ChatFailure
-from app.studio import narration_source, norm, require_english, validate_draft
+from app.studio import narration_source, norm, require_english
+from grounded_quiz import validate_source_question
 from quiz_quality import question_guidance
 
 LOGGER = logging.getLogger(__name__)
@@ -44,6 +45,19 @@ def _clean_text(text, *, ensure_question_mark=False):
     if ensure_question_mark and not value.endswith('?'):
         value = value.rstrip('.!') + '?'
     return value
+
+
+def _disambiguate_question(question_text, excluded_norm, batch_seen_norm):
+    """Differentiate two distinct-evidence questions if MT collapses their wording."""
+    if norm(question_text) not in batch_seen_norm:
+        return None
+    base = question_text.rstrip('?').strip()
+    lower_first = (base[0].lower() + base[1:]) if len(base) > 1 and base[0].isupper() and not base[:2].isupper() else base
+    for prefix in ('According to the source', 'Based on the museum notes', 'From the exhibit description'):
+        candidate = f'{prefix}, {lower_first}?'
+        if norm(candidate) not in excluded_norm and len(candidate) <= 1000:
+            return candidate
+    return None
 
 
 def _dedupe_options(translated_options, original_options):
@@ -160,47 +174,62 @@ class ViEnTranslator:
         started = time.monotonic()
         validated = []
         for raw in (source_questions or [])[:count]:
-            if not isinstance(raw, dict):
-                continue
-            candidate = {
-                'question': raw.get('question', ''),
-                'options': raw.get('options', []),
-                'correctIndex': raw.get('correctIndex', -1),
-                'explanation': raw.get('explanation') or raw.get('evidenceQuote', ''),
-                'evidenceQuote': raw.get('evidenceQuote', ''),
-            }
             try:
-                checked = validate_draft(json.dumps(candidate, ensure_ascii=False), source, 'quiz', [])
-            except ChatFailure:
+                checked = validate_source_question(raw, source)
+            except ChatFailure as err:
+                LOGGER.warning('Skipping invalid VI source question for translation: %s', err)
                 continue
             validated.append(checked)
 
         if not validated:
             raise ChatFailure('Không có câu hỏi tiếng Việt hợp lệ khớp với tư liệu để dịch.', 422)
 
-        stems = [_english_stem(name, item['evidenceQuote']) for item in validated]
+        excluded_norm = {norm(x) for x in (excluded or [])}
+        raw_stems = [_english_stem(name, item['evidenceQuote']) for item in validated]
+        stem_counts = {}
+        for s in raw_stems:
+            if s:
+                stem_counts[norm(s)] = stem_counts.get(norm(s), 0) + 1
+        # Only use a canned English stem when it is unique in this batch and not already excluded;
+        # always translate item['question'] too so collisions never drop a valid question.
+        stems = [
+            s if (s and stem_counts.get(norm(s), 0) == 1 and norm(s) not in excluded_norm) else None
+            for s in raw_stems
+        ]
         to_translate = []
-        for item, stem in zip(validated, stems):
-            if not stem:
-                to_translate.append(item['question'])
+        for item in validated:
+            to_translate.append(item['question'])
             to_translate.extend(item['options'])
             to_translate.append(item['explanation'])
 
         mapping = self.translate_texts(to_translate)
-        excluded_norm = {norm(x) for x in (excluded or [])}
+        batch_seen_norm = set()
         questions = []
         for item, stem in zip(validated, stems):
-            raw_question = stem if stem else mapping.get(item['question'].strip(), item['question'])
+            translated_vi_question = _clean_text(
+                mapping.get(item['question'].strip(), item['question']),
+                ensure_question_mark=True,
+            )[:1000]
+            raw_question = stem if stem else translated_vi_question
             question_text = _clean_text(raw_question, ensure_question_mark=True)[:1000]
             if norm(question_text) in excluded_norm:
-                continue
+                if translated_vi_question and norm(translated_vi_question) not in excluded_norm:
+                    question_text = translated_vi_question
+                else:
+                    disambiguated = _disambiguate_question(question_text, excluded_norm, batch_seen_norm)
+                    if not disambiguated:
+                        continue
+                    question_text = disambiguated
             raw_options = [mapping.get(opt.strip(), opt) for opt in item['options']]
             options = _dedupe_options(raw_options, item['options'])
             raw_explanation = mapping.get(item['explanation'].strip(), item['explanation'])
             explanation = _clean_text(raw_explanation)[:1500]
+            if len(explanation) < 5:
+                explanation = _clean_text(f"Source note: {item['evidenceQuote'].strip()}")[:1500]
             if len(question_text) < 5 or len(explanation) < 5 or len(options) != 4:
                 continue
             excluded_norm.add(norm(question_text))
+            batch_seen_norm.add(norm(question_text))
             questions.append({
                 'question': question_text,
                 'options': options,

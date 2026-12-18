@@ -91,6 +91,34 @@ def _validate_unconstrained_fallback(item, quote, excluded):
     }
 
 
+def validate_source_question(raw, source):
+    """Validate an already-generated VI quiz item against its verbatim quote in source.
+
+    Matches validate_indexed_question's grounding rules (quote-scoped check, word boundaries,
+    and minor-paraphrase fallback) so valid VI items are not dropped during VI->EN translation.
+    """
+    if not isinstance(raw, dict):
+        raise ChatFailure('Câu hỏi nguồn không hợp lệ.', 502)
+    quote = str(raw.get('evidenceQuote') or '').strip()
+    if not 6 <= len(quote) <= 1000 or norm(quote) not in norm(source):
+        raise ChatFailure('Trích dẫn của câu hỏi nguồn không nằm trong tư liệu.', 502)
+    candidate = {
+        'question': raw.get('question', ''),
+        'options': raw.get('options', []),
+        'correctIndex': raw.get('correctIndex', -1),
+        'explanation': quote,
+        'evidenceQuote': quote,
+    }
+    try:
+        return validate_draft(json.dumps(candidate, ensure_ascii=False), quote, 'quiz', [])
+    except ChatFailure:
+        pass
+    try:
+        return _validate_unconstrained_fallback(candidate, quote, [])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ChatFailure('Câu hỏi nguồn chưa khớp với đoạn trích dẫn.', 502) from exc
+
+
 def evidence_passages(source):
     passages = split_passages(source)
     if not passages:
