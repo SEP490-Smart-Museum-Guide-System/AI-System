@@ -336,7 +336,7 @@ Không tự đặt niên đại hay dữ kiện cho hiện vật. Không markdow
             example = f'<|im_start|>user\n{example_input}<|im_end|>\n<|im_start|>assistant\n{example_answer}<|im_end|>\n'
         prompt = f'<|im_start|>system\n{system}<|im_end|>\n{example}<|im_start|>user\n{payload}<|im_end|>\n<|im_start|>assistant\n{prefix}'
         # Quiz: use fewer tokens since the JSON output is bounded in size.
-        quiz_tokens = 350 if request.mode == 'quiz' else 800
+        quiz_tokens = 350 if request.mode == 'quiz' else 512
         started = time.monotonic()
         def validate(text):
             if request.mode == 'narration':
@@ -349,7 +349,7 @@ Không tự đặt niên đại hay dữ kiện cho hiện vật. Không markdow
                 if remaining < 3:
                     raise ChatFailure('Hết thời gian biên soạn thuyết minh. Vui lòng thử lại.', 504)
                 try:
-                    result = engine.generate_json(prompt, validate, max_new_tokens=800, min_new_tokens=0,
+                    result = engine.generate_json(prompt, validate, max_new_tokens=512, min_new_tokens=0,
                                                   temperature=0, repetition_penalty=1.08, seed=17 + attempt,
                                                   prefix=prefix, deadline_seconds=remaining)
                     break

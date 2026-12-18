@@ -25,6 +25,17 @@ CPU_STUDIO = CpuStudio(translator=TRANSLATOR)
 KEY = os.environ.get('AI_CHAT_SERVICE_KEY', '')
 DIFFICULTIES = ['easy', 'medium', 'hard']
 PORT = int(os.environ.get('GRADIO_SERVER_PORT', os.environ.get('PORT', '7860')))
+IS_ZERO_GPU = (
+    os.environ.get('SPACES_ZERO_GPU', '').strip().lower() in {'1', 'true', 'yes'}
+    or os.environ.get('ZERO_GPU', '').strip().lower() in {'1', 'true', 'yes'}
+    or getattr(ENGINE, 'gpu_name', None) == 'HF ZeroGPU'
+)
+DEDICATED_GPU = (not IS_ZERO_GPU) and getattr(ENGINE, 'device', 'cpu') == 'cuda' and bool(getattr(ENGINE, 'gpu_name', None))
+# ZeroGPU reserves quota upfront by declared duration; tight windows on RTX PRO 6000 Blackwell
+# get higher queue priority and fit more calls inside the free daily quota without falling back to CPU.
+NARRATION_GPU_DURATION = max(20, min(int(os.environ.get('SMGS_GPU_NARRATION_DURATION', '30')), 240))
+QUIZ_SINGLE_GPU_DURATION = max(15, min(int(os.environ.get('SMGS_GPU_QUIZ_SINGLE_DURATION', '25')), 240))
+QUIZ_BATCH_GPU_DURATION = max(35, min(int(os.environ.get('SMGS_GPU_QUIZ_BATCH_DURATION', '60')), 240))
 
 
 def checked(name, source, difficulty, excluded_json='[]'):
@@ -40,13 +51,14 @@ def checked(name, source, difficulty, excluded_json='[]'):
     return name.strip(), source.strip(), difficulty, excluded
 
 
-@spaces.GPU(duration=lambda name, source, difficulty, excluded, count, language='vi', source_questions=None: 45 if count == 1 else 90)
+@spaces.GPU(duration=lambda name, source, difficulty, excluded, count, language='vi', source_questions=None: QUIZ_SINGLE_GPU_DURATION if count == 1 else QUIZ_BATCH_GPU_DURATION)
 def gpu_quiz(name, source, difficulty, excluded, count, language='vi', source_questions=None):
     try:
+        budget = (QUIZ_SINGLE_GPU_DURATION - 5) if count == 1 else (QUIZ_BATCH_GPU_DURATION - 10)
         return generate_quiz_set(ENGINE, name, source, difficulty, excluded, count,
                                  language=language, source_questions=source_questions,
                                  translator=TRANSLATOR,
-                                 budget_seconds=40 if count == 1 else 85)
+                                 budget_seconds=budget)
     except ChatFailure as error:
         # Convert inside the worker: ZeroGPU otherwise discards custom error text.
         raise gr.Error(str(error)) from error
@@ -70,7 +82,7 @@ def submit(name, source, difficulty, excluded_json='[]', count=5, language='vi',
         raise gr.Error(str(error)) from error
 
 
-@spaces.GPU(duration=45)
+@spaces.GPU(duration=NARRATION_GPU_DURATION)
 def gpu_narration(payload):
     try:
         request = QuizPayload.model_validate(payload)
@@ -121,12 +133,17 @@ api = FastAPI(title='SMGS Gradio quiz bridge')
 
 @api.get('/ready')
 def ready():
+    runtime_mode = 'dedicated-gpu' if DEDICATED_GPU else ('zerogpu' if IS_ZERO_GPU else 'cpu')
     return {'status': 'ok', 'model_ready': True, 'model': f'{MODEL_ID.rsplit("/", 1)[-1]} / PyTorch',
-        'device': ENGINE.device, 'studio_modes': ['quiz', 'narration'],
-        'cpu_fallback_enabled': True, 'cpu_model_loaded': CPU_STUDIO.ready,
+        'device': ENGINE.device, 'runtime_mode': runtime_mode,
+        'gpu_name': getattr(ENGINE, 'gpu_name', None),
+        'dtype': str(getattr(ENGINE, 'dtype', '')).replace('torch.', '') or None,
+        'attn_implementation': getattr(ENGINE, 'attn_implementation', None),
+        'studio_modes': ['quiz', 'narration'],
+        'cpu_fallback_enabled': not DEDICATED_GPU, 'cpu_model_loaded': CPU_STUDIO.ready,
         'translator_model': TRANSLATOR.model_id, 'translator_ready': TRANSLATOR.ready,
         'narration_model': NARRATION_MODEL_ID,
-        'note': 'Readiness does not guarantee available ZeroGPU quota.'}
+        'note': 'Dedicated GPU active — direct CUDA inference.' if DEDICATED_GPU else 'Readiness does not guarantee available ZeroGPU quota.'}
 
 
 class QuizPayload(BaseModel):
@@ -185,6 +202,37 @@ async def translate_quiz_on_cpu(body, response, count):
     return result
 
 
+async def direct_dedicated_gpu_narration(body, response):
+    try:
+        result = await asyncio.to_thread(generate_draft, NARRATION_ENGINE, body)
+    except ChatFailure as error:
+        raise HTTPException(error.status, str(error),
+                            headers={'X-AI-Error-Code': getattr(error, 'code', 'MODEL_DRAFT_REJECTED')}) from error
+    response.headers['X-AI-Runtime'] = 'dedicated-gpu'
+    return result
+
+
+async def direct_dedicated_gpu_quiz(body, response, count):
+    try:
+        name, source, difficulty, excluded = checked(
+            body.artifactName, body.sourceText, body.difficulty, json.dumps(body.excludeQuestions)
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    try:
+        budget = (QUIZ_SINGLE_GPU_DURATION - 5) if count == 1 else (QUIZ_BATCH_GPU_DURATION - 10)
+        result = await asyncio.to_thread(
+            generate_quiz_set, ENGINE, name, source, difficulty, excluded, count,
+            language=body.languageCode, source_questions=body.sourceQuestions,
+            translator=TRANSLATOR, budget_seconds=budget,
+        )
+    except ChatFailure as error:
+        raise HTTPException(error.status, str(error),
+                            headers={'X-AI-Error-Code': getattr(error, 'code', 'MODEL_DRAFT_REJECTED')}) from error
+    response.headers['X-AI-Runtime'] = 'dedicated-gpu'
+    return result
+
+
 @api.post('/api/v1/studio/drafts')
 async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_service_key: str = Header(default='')):
     if not KEY or not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
@@ -198,12 +246,22 @@ async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_s
             LOGGER.warning('CPU VI->EN single translator fallback: %s', type(error).__name__)
     if request.headers.get('x-ai-runtime-preference') == 'cpu':
         return await cpu_draft(body, response)
+    if DEDICATED_GPU:
+        if body.mode == 'narration':
+            return await direct_dedicated_gpu_narration(body, response)
+        result = await direct_dedicated_gpu_quiz(body, response, 1)
+        if result.get('generatedCount') != 1 or not result.get('complete'):
+            raise HTTPException(502, 'Chưa nhận được một câu hỏi hợp lệ.')
+        return result['questions'][0]
     try:
         if body.mode == 'narration':
-            return await queued_narration(body, x_service_key, request.headers.get('x-ip-token', ''))
+            result = await queued_narration(body, x_service_key, request.headers.get('x-ip-token', ''))
+            response.headers['X-AI-Runtime'] = 'zerogpu'
+            return result
         result = await queued_quiz(body, x_service_key, 1, request.headers.get('x-ip-token', ''))
         if result.get('generatedCount') != 1 or not result.get('complete'):
             raise HTTPException(502, 'Chưa nhận được một câu hỏi hợp lệ.')
+        response.headers['X-AI-Runtime'] = 'zerogpu'
         return result['questions'][0]
     except HTTPException as error:
         if (error.headers or {}).get('X-AI-Error-Code') not in {'HF_GPU_QUOTA', 'HF_GPU_DURATION'}:
@@ -233,8 +291,12 @@ async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Respon
             LOGGER.warning('CPU VI->EN batch translator fallback: %s', type(error).__name__)
     if request.headers.get('x-ai-runtime-preference') == 'cpu':
         return await cpu_draft(body, response, body.count)
+    if DEDICATED_GPU:
+        return await direct_dedicated_gpu_quiz(body, response, body.count)
     try:
-        return await queued_quiz(body, x_service_key, body.count, request.headers.get('x-ip-token', ''))
+        result = await queued_quiz(body, x_service_key, body.count, request.headers.get('x-ip-token', ''))
+        response.headers['X-AI-Runtime'] = 'zerogpu'
+        return result
     except HTTPException as error:
         if (error.headers or {}).get('X-AI-Error-Code') not in {'HF_GPU_QUOTA', 'HF_GPU_DURATION'}:
             raise

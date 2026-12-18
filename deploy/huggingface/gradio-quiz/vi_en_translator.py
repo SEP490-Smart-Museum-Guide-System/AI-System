@@ -80,8 +80,16 @@ class _TransformersBatchTranslator:
             kwargs['revision'] = revision
         self._torch = torch
         self.model_id = model_id
+        is_zero_gpu = os.environ.get('SPACES_ZERO_GPU', '').strip().lower() in {'1', 'true', 'yes'}
+        use_cuda = (not is_zero_gpu) and torch.cuda.is_available()
+        self.device = 'cuda' if use_cuda else 'cpu'
         self.tokenizer = AutoTokenizer.from_pretrained(model_id, **kwargs)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(model_id, **kwargs).to('cpu').eval()
+        model = AutoModelForSeq2SeqLM.from_pretrained(model_id, **kwargs)
+        if use_cuda:
+            model = model.to('cuda', dtype=torch.float16)
+        else:
+            model = model.to('cpu')
+        self.model = model.eval()
         self._forced_bos_id = None
         if hasattr(self.tokenizer, 'lang_code_to_id') and 'en_XX' in getattr(self.tokenizer, 'lang_code_to_id', {}):
             self.tokenizer.src_lang = 'vi_VN'
@@ -108,6 +116,8 @@ class _TransformersBatchTranslator:
                     truncation=True,
                     max_length=512,
                 )
+                if self.device == 'cuda':
+                    encoded = {key: value.to('cuda', non_blocking=True) for key, value in encoded.items()}
                 generated = self.model.generate(**encoded, **generate_kwargs)
                 decoded = self.tokenizer.batch_decode(generated, skip_special_tokens=True)
                 outputs.extend(item.strip() for item in decoded)

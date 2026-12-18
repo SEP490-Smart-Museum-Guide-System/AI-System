@@ -1,4 +1,5 @@
 """Independent Gradio Space: source-constrained chatbot + CPU personalized tours."""
+import asyncio
 import json
 import logging
 import os
@@ -23,6 +24,13 @@ ENGINE = TorchGuideEngine()  # CUDA at module scope, as required by ZeroGPU.
 CHAT_KEY = os.environ.get('AI_CHAT_SERVICE_KEY', '')
 TOUR_KEY = os.environ.get('AI_TOUR_SERVICE_KEY', '')
 PORT = int(os.environ.get('GRADIO_SERVER_PORT', os.environ.get('PORT', '7860')))
+IS_ZERO_GPU = (
+    os.environ.get('SPACES_ZERO_GPU', '').strip().lower() in {'1', 'true', 'yes'}
+    or os.environ.get('ZERO_GPU', '').strip().lower() in {'1', 'true', 'yes'}
+    or getattr(ENGINE, 'gpu_name', None) == 'HF ZeroGPU'
+)
+DEDICATED_GPU = (not IS_ZERO_GPU) and getattr(ENGINE, 'device', 'cpu') == 'cuda' and bool(getattr(ENGINE, 'gpu_name', None))
+CHAT_GPU_DURATION = max(20, min(int(os.environ.get('SMGS_GPU_CHAT_DURATION', '30')), 240))
 EXAMPLES = json.loads((Path(__file__).parent / 'examples.json').read_text(encoding='utf-8'))
 
 
@@ -64,7 +72,7 @@ class ApiGuard:
         return await self.app(scope, replay, send)
 
 
-@spaces.GPU(duration=60)
+@spaces.GPU(duration=CHAT_GPU_DURATION)
 def gpu_chat(payload):
     try:
         request = Question.model_validate(payload)
@@ -189,6 +197,23 @@ async def queued_answer(body: Question):
 
 @api.post('/api/v1/guide/answers')
 async def answer(body: Question):
+    if DEDICATED_GPU:
+        try:
+            result = await asyncio.to_thread(
+                ENGINE.answer,
+                body.context.model_dump(),
+                body.question.strip(),
+                [t.model_dump() for t in body.history],
+            )
+            from app.engine import ground_answer, parse_answer
+            return ground_answer(
+                parse_answer(json.dumps(result, ensure_ascii=False)),
+                body.context.model_dump(),
+                body.question,
+                require_evidence=True,
+            )
+        except ChatFailure as error:
+            raise HTTPException(error.status, str(error)) from error
     return await queued_answer(body)
 
 
