@@ -1,3 +1,4 @@
+import io
 import logging
 import json
 import math
@@ -8,6 +9,7 @@ import struct
 import time
 from pathlib import Path
 
+from PIL import Image
 import trimesh
 
 from . import jobs
@@ -111,6 +113,31 @@ def _validate_surface_glb(output: Path) -> None:
         raise ReconstructionFailure("OpenMVS GLB không chứa bề mặt mesh; từ chối lưu point cloud như hiện vật 3D.")
 
 
+def _optimize_texture_bytes(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Convert opaque PNG texture atlases to JPEG q=88 to shrink GLB preview/download size."""
+    if mime != "image/png":
+        return data, mime
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            has_transparency = False
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                alpha = img.convert("RGBA").getchannel("A")
+                lo, _ = alpha.getextrema()
+                has_transparency = lo < 255
+            if has_transparency:
+                return data, mime
+            rgb = img.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=88, optimize=True, subsampling="4:2:0")
+            compressed = buf.getvalue()
+            if 0 < len(compressed) < len(data):
+                logger.info("Compressed GLB atlas PNG->JPEG: %d -> %d bytes", len(data), len(compressed))
+                return compressed, "image/jpeg"
+    except Exception as exc:
+        logger.warning("Keeping original PNG texture atlas: %s", exc)
+    return data, mime
+
+
 def _embed_glb_textures(output: Path) -> None:
     """Embed sidecar bytes without changing OpenMVS UVs or unlit materials."""
     try:
@@ -137,6 +164,7 @@ def _embed_glb_textures(output: Path) -> None:
             mime = "image/png" if data.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg" if data.startswith(b"\xff\xd8") else None
             if mime is None:
                 raise ValueError("Unsupported atlas image")
+            data, mime = _optimize_texture_bytes(data, mime)
             binary.extend(b"\x00" * (-len(binary) % 4))
             views = document.setdefault("bufferViews", [])
             item["bufferView"] = len(views)

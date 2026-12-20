@@ -171,5 +171,38 @@ class PerformanceTests(unittest.TestCase):
             audit = json.loads((root / 'performance.json').read_text())
             self.assertEqual((audit['original_images'], audit['selected_images']), (120, 60))
 
+    def test_embed_glb_textures_compresses_opaque_png_atlas_to_jpeg(self):
+        import struct
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # Create a noisy opaque 256x256 PNG (much larger in PNG than JPEG)
+            img = Image.effect_noise((256, 256), 60).convert('RGB')
+            atlas = root / 'model_0.png'
+            img.save(atlas, format='PNG')
+            png_size = atlas.stat().st_size
+            doc = {
+                'asset': {'version': '2.0'},
+                'buffers': [{'byteLength': 4}],
+                'bufferViews': [{'buffer': 0, 'byteOffset': 0, 'byteLength': 4}],
+                'images': [{'uri': 'model_0.png'}],
+            }
+            json_bytes = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+            json_bytes += b' ' * (-len(json_bytes) % 4)
+            bin_bytes = b'\x00\x01\x02\x03'
+            body = struct.pack('<II', len(json_bytes), 0x4E4F534A) + json_bytes + struct.pack('<II', len(bin_bytes), 0x004E4942) + bin_bytes
+            glb = root / 'model.glb'
+            glb.write_bytes(struct.pack('<4sII', b'glTF', 2, len(body) + 12) + body)
+
+            pipeline._embed_glb_textures(glb)
+            raw = glb.read_bytes()
+            magic, version, total_len = struct.unpack_from('<4sII', raw)
+            self.assertEqual((magic, version, total_len), (b'glTF', 2, len(raw)))
+            jlen, jkind = struct.unpack_from('<II', raw, 12)
+            self.assertEqual(jkind, 0x4E4F534A)
+            out_doc = json.loads(raw[20:20 + jlen].decode('utf-8'))
+            self.assertEqual(out_doc['images'][0]['mimeType'], 'image/jpeg')
+            self.assertLess(out_doc['bufferViews'][1]['byteLength'], png_size)
+
 
 if __name__ == '__main__': unittest.main()
