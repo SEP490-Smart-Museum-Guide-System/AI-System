@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from app.performance import ordered_pairs, settings
+from app.performance import materialize_image_subset, ordered_pairs, select_uniform_images, settings
 from app import reconstruction as pipeline
 
 
@@ -114,6 +114,62 @@ class PerformanceTests(unittest.TestCase):
                 self.assertEqual(updates[-1]['status'], 'FAILED')
                 self.assertIn('6/10', updates[-1]['error'])
                 self.assertFalse(any(Path(c.args[0][0]).name == 'DensifyPointCloud' for c in run.call_args_list))
+
+    def test_fast_preset_subsamples_uniformly_across_rings_and_applies_fast_flags(self):
+        self.assertEqual(settings('fast')['max_images'], 60)
+        self.assertFalse(settings('fast')['refine'])
+        self.assertIsNone(settings('balanced')['max_images'])
+        self.assertIsNone(settings('detailed')['max_images'])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            images = root / 'input'
+            images.mkdir()
+            for cam in (1, 2):
+                for idx in range(1, 91):
+                    (images / f'sketchfab_collection_1_CAM{cam}_1.{idx:04d}.png').touch()
+            picked = select_uniform_images(list(images.iterdir()), 60)
+            self.assertEqual(len(picked), 60)
+            cam1 = [p for p in picked if 'CAM1' in p.name]
+            cam2 = [p for p in picked if 'CAM2' in p.name]
+            self.assertEqual((len(cam1), len(cam2)), (30, 30))
+            subset_dir, original_count, selected_count = materialize_image_subset(images, root / 'subsampled-input', 60)
+            self.assertEqual((original_count, selected_count), (180, 60))
+            self.assertEqual(len(list(subset_dir.iterdir())), 60)
+            self.assertEqual(len(list(images.iterdir())), 180)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            images = root / 'input'
+            images.mkdir()
+            for i in range(120):
+                (images / f'image_{i:05d}.jpg').touch()
+            updates = []
+            def fake_run(args, cwd, label):
+                if len(args) > 1 and args[1] == 'mapper':
+                    out = Path(args[args.index('--output_path') + 1]) / '0'
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / 'images.bin').touch()
+            with patch.object(pipeline, 'openmvs_available', return_value=True), \
+                    patch.object(pipeline, '_registered_image_count', return_value=60), \
+                    patch.object(pipeline, '_validate_camera_calibration'), \
+                    patch.object(pipeline, '_ply_vertex_count', return_value=500), \
+                    patch.object(pipeline, '_embed_glb_textures'), \
+                    patch.object(pipeline, 'normalize_capture_orientation', return_value={'applied': True}), \
+                    patch.object(pipeline, '_validate_surface_glb'), \
+                    patch.object(pipeline, '_run', side_effect=fake_run) as run:
+                pipeline.process('fast-test', root, dense_method='patchmatch', quality='fast', capture_order='ordered',
+                                 on_update=lambda _, **kw: updates.append(kw))
+            self.assertEqual(updates[-1]['status'], 'REVIEW_REQUIRED')
+            commands = [call.args[0] for call in run.call_args_list]
+            extract = next(c for c in commands if len(c) > 1 and c[1] == 'feature_extractor')
+            self.assertEqual(extract[extract.index('--SiftExtraction.max_num_features') + 1], '4096')
+            undistort = next(c for c in commands if len(c) > 1 and c[1] == 'image_undistorter')
+            self.assertEqual(undistort[undistort.index('--max_image_size') + 1], '1400')
+            dense = next(c for c in commands if Path(c[0]).name == 'DensifyPointCloud')
+            self.assertEqual(dense[dense.index('--number-views') + 1], '4')
+            self.assertFalse(any(Path(c[0]).name == 'RefineMesh' for c in commands))
+            audit = json.loads((root / 'performance.json').read_text())
+            self.assertEqual((audit['original_images'], audit['selected_images']), (120, 60))
 
 
 if __name__ == '__main__': unittest.main()

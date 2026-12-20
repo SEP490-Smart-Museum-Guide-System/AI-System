@@ -102,7 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', nargs='?', help='Folder of one object; quoted Windows paths supported')
     parser.add_argument('--mode', choices=['auto', 'photos', 'benchmark'], default='auto')
-    parser.add_argument('--quality', choices=['detailed', 'balanced', 'preview'], default='detailed', help='CPU depth/mesh budget; detailed preserves previous CLI behavior')
+    parser.add_argument('--quality', choices=['detailed', 'balanced', 'fast', 'preview'], default='detailed', help='CPU depth/mesh budget; detailed preserves previous CLI behavior')
     parser.add_argument('--ordered-capture', action='store_true', help='Image filename order follows capture loops; reduce candidate matching pairs')
     parser.add_argument('--check', action='store_true', help='List input/mode only; do not start Docker or reconstruction')
     parser.add_argument('--prepare-only', action='store_true', help='Validate images and benchmark calibration; no reconstruction')

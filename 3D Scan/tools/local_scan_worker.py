@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import reconstruction as pipeline
+from app.performance import materialize_image_subset, resolve_threads, settings as performance_settings
 from app.validation import validate_image
 from tools.audit_dataset_cameras import run as audit_cameras, image_key
 
@@ -24,18 +25,22 @@ def write_status(root, **changes):
     print(f"[{state.get('status')}] {state.get('progress', 0)}% {state.get('error', '')}", flush=True)
 
 
-def prepare_priors(root, report, on_progress=None, *, images=None):
+def prepare_priors(root, report, on_progress=None, *, images=None, threads=4, sift_max_features=None):
     """Match source-image features and triangulate with fixed, audited camera priors."""
     audit = root / 'camera-audit'
     database = root / 'features.db'
     images = images if images is not None else root / 'input'
     K = report['selected']
-    pipeline._run(['colmap', 'feature_extractor', '--database_path', str(database),
-                   '--image_path', str(images), '--ImageReader.single_camera', '1',
-                   '--ImageReader.camera_model', 'PINHOLE', '--ImageReader.camera_params',
-                   ','.join(str(K[k]) for k in ('fx', 'fy', 'cx', 'cy')),
-                   '--SiftExtraction.use_gpu', '0', '--SiftExtraction.num_threads', '4'],
-                  root, 'COLMAP CPU features')
+    extract_cmd = [
+        'colmap', 'feature_extractor', '--database_path', str(database),
+        '--image_path', str(images), '--ImageReader.single_camera', '1',
+        '--ImageReader.camera_model', 'PINHOLE', '--ImageReader.camera_params',
+        ','.join(str(K[k]) for k in ('fx', 'fy', 'cx', 'cy')),
+        '--SiftExtraction.use_gpu', '0', '--SiftExtraction.num_threads', str(threads),
+    ]
+    if sift_max_features:
+        extract_cmd.extend(['--SiftExtraction.max_num_features', str(sift_max_features)])
+    pipeline._run(extract_cmd, root, 'COLMAP CPU features')
     if on_progress:
         on_progress(progress=20)
     with sqlite3.connect(database) as connection:
@@ -48,6 +53,8 @@ def prepare_priors(root, report, on_progress=None, *, images=None):
         if not line.strip():
             continue
         fields = line.split()
+        if fields[9] not in ids:
+            continue
         fields[0], fields[8] = map(str, ids[fields[9]])
         aligned.append(' '.join(fields) + '\n\n')
     (priors / 'images.txt').write_text(''.join(aligned))
@@ -60,17 +67,20 @@ def prepare_priors(root, report, on_progress=None, *, images=None):
     # Include close views within and across the two LR3D camera rings.
     names = sorted(ids)
     frames = {name: image_key(Path(name))[1] for name in names}
+    orbit_frames = sorted(set(frames.values()))
+    stride = max(1, round(90 / max(1, len(orbit_frames))))
+    frame_window = max(5, stride * 3)
     pairs = []
     for index, first in enumerate(names):
         for second in names[index + 1:]:
             difference = abs(frames[first] - frames[second])
-            if min(difference, 90 - difference) <= 5:
+            if min(difference, 90 - difference) <= frame_window:
                 pairs.append(f'{first} {second}\n')
     pair_file = root / 'pairs.txt'
     pair_file.write_text(''.join(pairs))
     pipeline._run(['colmap', 'matches_importer', '--database_path', str(database),
                    '--match_list_path', str(pair_file), '--match_type', 'pairs',
-                   '--SiftMatching.use_gpu', '0', '--SiftMatching.num_threads', '4'],
+                   '--SiftMatching.use_gpu', '0', '--SiftMatching.num_threads', str(threads)],
                   root, 'COLMAP CPU neighboring matches')
     if on_progress:
         on_progress(progress=28)
@@ -130,13 +140,26 @@ def run(source, root, prepare_only=False, on_update=None, *, managed_upload=Fals
                           'Cameras are estimated from photos. Missing or occluded surfaces may remain.'))
     try:
         images = prepare_images(source, root, config, managed_upload)
+        options = performance_settings(quality, capture_order)
+        threads = resolve_threads(bool(options.get('auto_threads')))
         sparse = None
         if mode == 'benchmark':
             report_status(progress=10)
             report = audit_cameras(source, root / 'camera-audit')
             if not prepare_only:
+                if options.get('max_images'):
+                    images, _, _ = materialize_image_subset(
+                        images, root / 'subsampled-input', options['max_images']
+                    )
                 report_status(progress=15)
-                sparse = prepare_priors(root, report, on_progress=report_status, images=images)
+                sparse = prepare_priors(
+                    root,
+                    report,
+                    on_progress=report_status,
+                    images=images,
+                    threads=threads,
+                    sift_max_features=options.get('sift_max_features'),
+                )
         if prepare_only:
             report_status(status='CHECKED', progress=0,
                          note='Input validation/calibration only. No model generated.')

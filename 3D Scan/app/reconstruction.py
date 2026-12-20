@@ -12,7 +12,12 @@ import trimesh
 
 from . import jobs
 from .orientation import normalize_capture_orientation
-from .performance import ordered_pairs, settings as performance_settings
+from .performance import (
+    materialize_image_subset,
+    ordered_pairs,
+    resolve_threads,
+    settings as performance_settings,
+)
 from .settings import COLMAP_COMMAND, COLMAP_CAMERA_MODEL, OPENMVS_BIN_DIR, OPENMVS_COMMANDS
 
 logger = logging.getLogger(__name__)
@@ -213,7 +218,8 @@ def _validate_camera_calibration(model_dir: Path) -> None:
             )
 
 
-def _ordered_sfm(images_dir: Path, workspace: Path, job_dir: Path, audit: dict) -> list[Path]:
+def _ordered_sfm(images_dir: Path, workspace: Path, job_dir: Path, audit: dict,
+                 *, threads: int = 4, sift_max_features: int | None = None) -> list[Path]:
     """Bound matching work for explicitly ordered photos; reuse features on fallback."""
     database = workspace / 'database.db'
     names = sorted(p.name for p in images_dir.iterdir() if p.is_file())
@@ -222,23 +228,28 @@ def _ordered_sfm(images_dir: Path, workspace: Path, job_dir: Path, audit: dict) 
     pair_file.write_text(''.join(f'{a} {b}\n' for a, b in pairs), encoding='utf8')
     audit.update(matching='ordered', candidate_pairs=len(pairs),
                  exhaustive_pairs=len(names) * (len(names)-1) // 2, exhaustive_fallback=False)
-    _run([COLMAP_COMMAND, 'feature_extractor', '--database_path', str(database),
-          '--image_path', str(images_dir), '--ImageReader.single_camera', '1',
-          '--ImageReader.camera_model', COLMAP_CAMERA_MODEL,
-          '--SiftExtraction.use_gpu', '0', '--SiftExtraction.num_threads', '4'], job_dir, 'COLMAP CPU features')
+    extract_cmd = [
+        COLMAP_COMMAND, 'feature_extractor', '--database_path', str(database),
+        '--image_path', str(images_dir), '--ImageReader.single_camera', '1',
+        '--ImageReader.camera_model', COLMAP_CAMERA_MODEL,
+        '--SiftExtraction.use_gpu', '0', '--SiftExtraction.num_threads', str(threads),
+    ]
+    if sift_max_features:
+        extract_cmd.extend(['--SiftExtraction.max_num_features', str(sift_max_features)])
+    _run(extract_cmd, job_dir, 'COLMAP CPU features')
 
     def map_into(name):
         output = workspace / name
         output.mkdir()
         _run([COLMAP_COMMAND, 'mapper', '--database_path', str(database),
               '--image_path', str(images_dir), '--output_path', str(output),
-              '--Mapper.num_threads', '4'], job_dir, f'COLMAP {name} camera mapping')
+              '--Mapper.num_threads', str(threads)], job_dir, f'COLMAP {name} camera mapping')
         return [p.parent for p in output.glob('*/images.bin')]
 
     try:
         _run([COLMAP_COMMAND, 'matches_importer', '--database_path', str(database),
               '--match_list_path', str(pair_file), '--match_type', 'pairs',
-              '--SiftMatching.use_gpu', '0', '--SiftMatching.num_threads', '4'], job_dir, 'COLMAP ordered matches')
+              '--SiftMatching.use_gpu', '0', '--SiftMatching.num_threads', str(threads)], job_dir, 'COLMAP ordered matches')
         models = map_into('ordered-sparse')
         if max((_registered_image_count(p) for p in models), default=0) >= max(5, math.ceil(.8 * len(names))):
             return models
@@ -250,7 +261,7 @@ def _ordered_sfm(images_dir: Path, workspace: Path, job_dir: Path, audit: dict) 
     audit['exhaustive_fallback'] = True
     logger.warning('Ordered matching insufficient; retrying exhaustive matching')
     _run([COLMAP_COMMAND, 'exhaustive_matcher', '--database_path', str(database),
-          '--SiftMatching.use_gpu', '0', '--SiftMatching.num_threads', '4'], job_dir, 'COLMAP exhaustive fallback matches')
+          '--SiftMatching.use_gpu', '0', '--SiftMatching.num_threads', str(threads)], job_dir, 'COLMAP exhaustive fallback matches')
     return map_into('fallback-sparse')
 
 
@@ -269,7 +280,8 @@ def process(job_id: str, job_dir: Path, *, on_update=None, sparse_model=None,
         # Preserve direct callers' legacy resolution setting unless a preset was requested.
         if quality is not None:
             resolution_level = options['resolution_level']
-        audit.update(options, resolution_level=resolution_level)
+        threads = resolve_threads(bool(options.get('auto_threads')))
+        audit.update(options, resolution_level=resolution_level, threads=threads)
         if not openmvs_available():
             raise ReconstructionFailure(
                 "Worker thiếu OpenMVS CPU (InterfaceCOLMAP, DensifyPointCloud, ReconstructMesh, "
@@ -279,15 +291,27 @@ def process(job_id: str, job_dir: Path, *, on_update=None, sparse_model=None,
         mvs_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
 
+        # Opt-in uniform keyframe subsampling (only enabled on the 'fast' preset).
+        if sparse_model is None and options.get('max_images'):
+            images_dir, original_count, selected_count = materialize_image_subset(
+                images_dir, job_dir / 'subsampled-input', options['max_images']
+            )
+            audit.update(original_images=original_count, selected_images=selected_count)
+
         # COLMAP performs only CPU SfM here. Its CUDA-only PatchMatch dense stage is disabled.
         if sparse_model is None:
             update(job_id, progress=10)
             if capture_order == 'ordered':
-                models = _ordered_sfm(images_dir, workspace, job_dir, audit)
+                ordered_kwargs = {}
+                if threads != 4:
+                    ordered_kwargs['threads'] = threads
+                if options.get('sift_max_features'):
+                    ordered_kwargs['sift_max_features'] = options['sift_max_features']
+                models = _ordered_sfm(images_dir, workspace, job_dir, audit, **ordered_kwargs)
             else:
                 audit['matching'] = 'automatic'
                 _run([COLMAP_COMMAND, "automatic_reconstructor", "--workspace_path", str(workspace),
-                      "--image_path", str(images_dir), "--use_gpu", "0", "--num_threads", "4",
+                      "--image_path", str(images_dir), "--use_gpu", "0", "--num_threads", str(threads),
                       "--dense", "0", "--single_camera", "1", "--camera_model", COLMAP_CAMERA_MODEL], job_dir, "COLMAP SfM")
                 models = [path.parent for path in workspace.glob("sparse/*/images.bin")]
         else:
@@ -310,9 +334,10 @@ def process(job_id: str, job_dir: Path, *, on_update=None, sparse_model=None,
             )
         _validate_camera_calibration(sparse_model)
         undistorted = workspace / "undistorted"
+        max_image_size = str(options.get('max_image_size', 2000))
         _run([COLMAP_COMMAND, "image_undistorter", "--image_path", str(images_dir),
               "--input_path", str(sparse_model), "--output_path", str(undistorted),
-              "--output_type", "COLMAP", "--max_image_size", "2000", "--blank_pixels", "1"], job_dir,
+              "--output_type", "COLMAP", "--max_image_size", max_image_size, "--blank_pixels", "1"], job_dir,
              "COLMAP image undistortion")
         update(job_id, progress=45)
 
@@ -323,8 +348,10 @@ def process(job_id: str, job_dir: Path, *, on_update=None, sparse_model=None,
             raise ReconstructionFailure("Invalid local dense reconstruction options")
         dense_args = (["--resolution-level", str(resolution_level),
                        "--min-resolution", str(options['min_resolution'])] if dense_method == "patchmatch" else [])
+        if dense_method == "patchmatch" and options.get('dense_views'):
+            dense_args.extend(["--number-views", str(options['dense_views'])])
         _run([_tool("DensifyPointCloud"), str(scene), "--fusion-mode", "0" if dense_method == "patchmatch" else "-2",
-              *dense_args, "--tower-mode", "0", "--max-threads", "4"], mvs_dir,
+              *dense_args, "--tower-mode", "0", "--max-threads", str(threads)], mvs_dir,
              "OpenMVS CPU PatchMatch densification" if dense_method == "patchmatch" else "OpenMVS CPU SGM densification")
         update(job_id, progress=70)
 
@@ -343,9 +370,12 @@ def process(job_id: str, job_dir: Path, *, on_update=None, sparse_model=None,
             _run([_tool("InterfaceCOLMAP"), "-i", str(undistorted), "-o", str(patchmatch_scene),
                   "--image-folder", str(undistorted / "images")], reconstruction_dir,
                  "OpenMVS COLMAP re-import for CPU PatchMatch")
+            fallback_args = ["--resolution-level", str(resolution_level),
+                             "--min-resolution", str(options['min_resolution'])]
+            if options.get('dense_views'):
+                fallback_args.extend(["--number-views", str(options['dense_views'])])
             _run([_tool("DensifyPointCloud"), str(patchmatch_scene), "--fusion-mode", "0",
-                  "--resolution-level", str(resolution_level), "--min-resolution", str(options['min_resolution']),
-                  "--tower-mode", "0", "--max-threads", "4"], reconstruction_dir,
+                  *fallback_args, "--tower-mode", "0", "--max-threads", str(threads)], reconstruction_dir,
                  "OpenMVS CPU PatchMatch fallback")
             dense_scene = reconstruction_dir / "scene_dense.mvs"
             dense_cloud = reconstruction_dir / "scene_dense.ply"
@@ -358,19 +388,19 @@ def process(job_id: str, job_dir: Path, *, on_update=None, sparse_model=None,
         logger.info("OpenMVS dense point cloud contains %s points for job %s", dense_points, job_id)
 
         _run([_tool("ReconstructMesh"), str(dense_scene), "-p", str(dense_cloud),
-              "--close-holes", "0", "--max-threads", "4"], reconstruction_dir, "OpenMVS mesh reconstruction")
+              "--close-holes", "0", "--max-threads", str(threads)], reconstruction_dir, "OpenMVS mesh reconstruction")
         mesh = reconstruction_dir / "scene_dense_mesh.ply"
         refined_mesh = mesh
         if options['refine']:
             _run([_tool("RefineMesh"), str(dense_scene), "-m", str(mesh),
-                  "--close-holes", "0", "--decimate", "1", "--max-threads", "4"], reconstruction_dir, "OpenMVS mesh refinement")
+                  "--close-holes", "0", "--decimate", "1", "--max-threads", str(threads)], reconstruction_dir, "OpenMVS mesh refinement")
             refined_mesh = reconstruction_dir / "scene_dense_refine.ply"
         _run([_tool("TextureMesh"), str(dense_scene), "-m", str(refined_mesh),
               "-o", str(output_dir / "model.glb"), "--export-type", "glb",
               "--resolution-level", "0", "--min-resolution", "640", "--max-texture-size", str(options['texture_size']),
               "--virtual-face-images", "3", "--cost-smoothness-ratio", "0.5",
               "--global-seam-leveling", "0", "--local-seam-leveling", "0",
-              "--max-threads", "4"], reconstruction_dir, "OpenMVS texture mapping")
+              "--max-threads", str(threads)], reconstruction_dir, "OpenMVS texture mapping")
         update(job_id, progress=90)
 
         model_path = output_dir / "model.glb"
