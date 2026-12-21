@@ -36,6 +36,15 @@ DEDICATED_GPU = (not IS_ZERO_GPU) and getattr(ENGINE, 'device', 'cpu') == 'cuda'
 NARRATION_GPU_DURATION = max(20, min(int(os.environ.get('SMGS_GPU_NARRATION_DURATION', '30')), 240))
 QUIZ_SINGLE_GPU_DURATION = max(15, min(int(os.environ.get('SMGS_GPU_QUIZ_SINGLE_DURATION', '25')), 240))
 QUIZ_BATCH_GPU_DURATION = max(35, min(int(os.environ.get('SMGS_GPU_QUIZ_BATCH_DURATION', '60')), 240))
+GPU_INFRA_FALLBACK_CODES = {
+    'HF_GPU_QUOTA',
+    'HF_GPU_DURATION',
+    'HF_GPU_UNAVAILABLE',
+    'HF_QUEUE_TIMEOUT',
+    'HF_QUEUE_PROTOCOL',
+    'HF_QUEUE_INCOMPLETE',
+    'GPU_WORKER_ERROR',
+}
 
 
 def checked(name, source, difficulty, excluded_json='[]'):
@@ -90,6 +99,10 @@ def gpu_narration(payload):
     except ChatFailure as error:
         return {'ok': False, 'error': {'status': error.status, 'detail': str(error),
                                       'code': getattr(error, 'code', 'MODEL_DRAFT_REJECTED')}}
+    except Exception as error:
+        LOGGER.warning('GPU narration worker error: %s', type(error).__name__)
+        return {'ok': False, 'error': {'status': 503, 'detail': 'GPU worker gặp sự cố tạm thời.',
+                                      'code': 'GPU_WORKER_ERROR'}}
 
 
 def submit_narration(name, source, audience='general', tone='vivid', language='vi'):
@@ -183,7 +196,13 @@ async def queued_narration(body, x_service_key, ip_token=''):
     if not KEY: raise HTTPException(503, 'Chưa cấu hình AI_CHAT_SERVICE_KEY trong Secrets.')
     if not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
         raise HTTPException(401, 'Service key không hợp lệ.')
-    result = await queued_result(PORT, 'soan_thuyet_minh', [body.artifactName, body.sourceText, body.audience, body.tone, body.languageCode], ip_token)
+    result = await queued_result(
+        PORT,
+        'soan_thuyet_minh',
+        [body.artifactName, body.sourceText, body.audience, body.tone, body.languageCode],
+        ip_token,
+        timeout=max(45, NARRATION_GPU_DURATION + 20),
+    )
     if result.get('ok') is True:
         return result['result']
     error = result.get('error', {})
@@ -283,7 +302,7 @@ async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_s
         response.headers['X-AI-Runtime'] = 'zerogpu'
         return result['questions'][0]
     except HTTPException as error:
-        if (error.headers or {}).get('X-AI-Error-Code') not in {'HF_GPU_QUOTA', 'HF_GPU_DURATION'}:
+        if (error.headers or {}).get('X-AI-Error-Code') not in GPU_INFRA_FALLBACK_CODES:
             raise
     return await cpu_draft(body, response)
     # Existing BE/FE requests one item at a time with prior questions excluded.
@@ -321,7 +340,7 @@ async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Respon
         response.headers['X-AI-Runtime'] = 'zerogpu'
         return result
     except HTTPException as error:
-        if (error.headers or {}).get('X-AI-Error-Code') not in {'HF_GPU_QUOTA', 'HF_GPU_DURATION'}:
+        if (error.headers or {}).get('X-AI-Error-Code') not in GPU_INFRA_FALLBACK_CODES:
             if partial_cpu_translation is not None:
                 response.headers['X-AI-Runtime'] = 'cpu-translator'
                 return partial_cpu_translation

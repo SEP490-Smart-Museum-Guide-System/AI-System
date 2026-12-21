@@ -155,6 +155,18 @@ def run(bundle, port):
             from hf_queue import queue_failure
             check('queue distinguishes GPU quota from model rejection', queue_failure('GPU quota exhausted').headers['X-AI-Error-Code'], 'HF_GPU_QUOTA')
             entry.ENGINE.fail_after = None
+            original_queued_narration = entry.queued_narration
+            async def unavailable_narration(body, x_service_key, ip_token=''):
+                from fastapi import HTTPException
+                raise HTTPException(503, 'HF chưa cấp được tiến trình suy luận. Vui lòng thử lại sau.',
+                                    headers={'X-AI-Error-Code': 'HF_GPU_UNAVAILABLE'})
+            entry.queued_narration = unavailable_narration
+            try:
+                unavailable = client.post(route, headers=headers, json=narration_payload)
+                check('HF_GPU_UNAVAILABLE narration falls back to CPU', unavailable.status_code, 200)
+                check('HF_GPU_UNAVAILABLE fallback runtime is explicit', unavailable.headers.get('X-AI-Runtime'), 'onnx-cpu')
+            finally:
+                entry.queued_narration = original_queued_narration
             cpu_narration = client.post(route, headers={**headers, 'X-AI-Runtime-Preference': 'cpu'}, json=narration_payload)
             check('explicit CPU narration is real validated output', cpu_narration.status_code, 200)
             check('explicit CPU runtime header', cpu_narration.headers.get('X-AI-Runtime'), 'onnx-cpu')

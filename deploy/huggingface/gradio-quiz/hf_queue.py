@@ -9,10 +9,26 @@ from fastapi import HTTPException
 LOGGER = logging.getLogger(__name__)
 
 
+def _classify_reason_hint(text):
+    for tag, markers in (
+        ('quota', ('quota', 'gpu time', 'daily limit')),
+        ('duration', ('duration',)),
+        ('auth', ('sign in', 'login', 'unauthenticated', 'unauthorized', 'token')),
+        ('queue_full', ('queue full', 'queue is full', 'too many requests')),
+        ('no_gpu', ('no gpu', 'unavailable', 'capacity', 'busy', 'resource')),
+        ('timeout', ('timeout', 'timed out')),
+        ('worker_error', ('cuda', 'oom', 'out of memory', 'runtimeerror', 'exception', 'traceback')),
+    ):
+        if any(marker in text for marker in markers):
+            return tag
+    return 'unknown'
+
+
 def queue_failure(error):
     # Classify known infrastructure errors without logging source text, headers
     # or opaque exception bodies from third-party libraries.
     text = str(error or '').casefold()
+    reason = _classify_reason_hint(text)
     if 'quota' in text or 'gpu time' in text or 'daily limit' in text:
         status, code = 429, 'HF_GPU_QUOTA'
         detail = 'HF ZeroGPU đã hết hạn mức cho lượt gọi API. Cần chờ hạn mức được cấp lại.'
@@ -25,7 +41,7 @@ def queue_failure(error):
     else:
         status, code = 503, 'HF_GPU_UNAVAILABLE'
         detail = 'HF chưa cấp được tiến trình suy luận. Vui lòng thử lại sau.'
-    LOGGER.warning('HF queue failed code=%s', code)
+    LOGGER.warning('HF queue failed code=%s reason=%s errorType=%s', code, reason, type(error).__name__)
     return HTTPException(status, detail, headers={'X-AI-Error-Code': code})
 
 
