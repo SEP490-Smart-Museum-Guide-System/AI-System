@@ -10,8 +10,6 @@ on:
       - 'deploy/huggingface/gradio-guide/**'
       - 'deploy/huggingface/tests/**'
       - 'tools/prepare-hf-space.py'
-      - 'tools/deploy-hf-spaces.py'
-      - '.github/workflows/deploy-huggingface.yml'
   workflow_dispatch:
     inputs:
       service:
@@ -46,7 +44,7 @@ jobs:
           test "$GITHUB_REF" = 'refs/heads/main' || { echo 'Deploy from main only'; exit 1; }
           python -c 'import os,json; s=os.environ["REQUESTED_SERVICE"]; print("services="+json.dumps(["quiz","guide"] if s=="all" else [s]))' >> "$GITHUB_OUTPUT"
       - name: Install test dependencies
-        run: python -m pip install 'fastapi>=0.115' 'pydantic>=2,<3' httpx numpy
+        run: python -m pip install 'fastapi>=0.115' 'pydantic>=2,<3' httpx numpy 'huggingface-hub>=1.16,<2'
       - name: Run Hugging Face regression tests
         run: python -m unittest discover -s deploy/huggingface/tests -v
 
