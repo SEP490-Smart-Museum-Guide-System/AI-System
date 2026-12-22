@@ -22,6 +22,19 @@ CPU_SLOT_WAIT_SECONDS = 60
 MAX_CPU_QUEUE_WAITERS = 8
 
 
+class _BudgetedEngine:
+    """Per-request deadline wrapper so CPU fallback fits inside the caller timeout."""
+
+    def __init__(self, engine, budget_seconds):
+        self._engine = engine
+        self.lock = engine.lock
+        self.draft_budget_seconds = budget_seconds
+
+    def generate_json(self, prompt, validator, **kwargs):
+        kwargs['deadline_seconds'] = min(kwargs.get('deadline_seconds') or self.draft_budget_seconds, self.draft_budget_seconds)
+        return self._engine.generate_json(prompt, validator, **kwargs)
+
+
 class CpuStudio:
     def __init__(self, loader=None, translator=None):
         self._loader = loader or self._load
@@ -67,9 +80,10 @@ class CpuStudio:
     def ready(self):
         return self._engine is not None or self._narration_engine is not None
 
-    def _acquire_slot(self, mode):
+    def _acquire_slot(self, mode, wait_seconds=CPU_SLOT_WAIT_SECONDS):
         queued_at = time.monotonic()
         ticket = object()
+        wait_limit = max(5, min(float(wait_seconds), CPU_SLOT_WAIT_SECONDS))
         with self._queue_condition:
             if len(self._waiters) >= MAX_CPU_QUEUE_WAITERS:
                 LOGGER.warning('CPU draft queue full mode=%s waiters=%d', mode, len(self._waiters))
@@ -77,7 +91,7 @@ class CpuStudio:
                 error.code = 'CPU_STUDIO_BUSY'
                 raise error
             self._waiters.append(ticket)
-            deadline = queued_at + CPU_SLOT_WAIT_SECONDS
+            deadline = queued_at + wait_limit
             while self._active or self._waiters[0] is not ticket:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -99,10 +113,13 @@ class CpuStudio:
             self._active = False
             self._queue_condition.notify_all()
 
-    def generate(self, body, count=None):
-        queue_wait = self._acquire_slot(body.mode)
+    def generate(self, body, count=None, *, budget_seconds=170):
+        total_budget = max(30.0, min(float(budget_seconds or 170), 215.0))
+        slot_wait_cap = min(CPU_SLOT_WAIT_SECONDS, max(5.0, total_budget - 35.0))
+        queue_wait = self._acquire_slot(body.mode, wait_seconds=slot_wait_cap)
         started = time.monotonic()
-        LOGGER.warning('CPU draft started mode=%s sourceChars=%d queueWaitSeconds=%.1f', body.mode, len(body.sourceText), queue_wait)
+        LOGGER.warning('CPU draft started mode=%s sourceChars=%d queueWaitSeconds=%.1f budgetSeconds=%.1f',
+                       body.mode, len(body.sourceText), queue_wait, total_budget)
         try:
             attribute = '_narration_engine' if body.mode == 'narration' else '_engine'
             engine = getattr(self, attribute)
@@ -114,12 +131,14 @@ class CpuStudio:
                 except Exception as error:
                     LOGGER.error('CPU model initialization failed type=%s', type(error).__name__)
                     raise ChatFailure('Model CPU chưa tải xong. Vui lòng thử lại sau.', 503) from error
+            elapsed = queue_wait + (time.monotonic() - started)
+            inference_budget = max(20.0, min(170.0, total_budget - elapsed))
             if body.mode == 'narration':
-                return generate_draft(engine, body)
+                return generate_draft(_BudgetedEngine(engine, inference_budget), body)
             result = generate_quiz_set(engine, body.artifactName, body.sourceText, body.difficulty,
                                        body.excludeQuestions, count or 1, language=getattr(body, 'languageCode', 'vi'),
                                        source_questions=getattr(body, 'sourceQuestions', None),
-                                       translator=self._translator, budget_seconds=170)
+                                       translator=self._translator, budget_seconds=inference_budget)
             if count is not None:
                 return result
             if result.get('generatedCount') != 1 or not result.get('complete'):

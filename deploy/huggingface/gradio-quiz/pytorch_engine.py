@@ -159,16 +159,33 @@ class TorchQuizEngine:
             gen_kwargs['stopping_criteria'] = StoppingCriteriaList(
                 [JsonComplete(self.tokenizer, length, prefix, self._brace_ids)]
             )
-        with torch.inference_mode(), torch.random.fork_rng(devices=devices):
-            if seed is not None:
-                torch.manual_seed(seed)
-            output = self.model.generate(**inputs, **gen_kwargs)
-        text = prefix + self.tokenizer.decode(output[0, length:], skip_special_tokens=True).strip()
+        output = None
+        try:
+            with torch.inference_mode(), torch.random.fork_rng(devices=devices):
+                if seed is not None:
+                    torch.manual_seed(seed)
+                output = self.model.generate(**inputs, **gen_kwargs)
+            text = prefix + self.tokenizer.decode(output[0, length:], skip_special_tokens=True).strip()
+            generated = output.shape[1] - length
+        except RuntimeError as error:
+            if self.device == 'cuda' and ('out of memory' in str(error).casefold() or 'cuda' in str(error).casefold()):
+                LOGGER.warning('CUDA runtime/OOM failure type=%s inputTokens=%d', type(error).__name__, length)
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                failure = ChatFailure('GPU tạm tràn bộ nhớ. Hệ thống đang chuyển sang chế độ dự phòng.', 503)
+                failure.code = 'GPU_OOM'
+                raise failure from error
+            raise
+        finally:
+            del inputs
+            if output is not None:
+                del output
         # The shared SMGS validator rejects incomplete JSON, fabricated numbers and unsupported answers.
         try:
             return validator(text)
         except ChatFailure as error:
-            generated = output.shape[1] - length
             code = getattr(error, 'code', 'invalid_draft')
             if code == 'invalid_json' and generated >= token_cap:
                 code = 'output_token_limit'

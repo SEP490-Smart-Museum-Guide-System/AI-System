@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import secrets
+import time
 from typing import Literal
 import spaces  # Must initialize ZeroGPU before loading the PyTorch model.
 import gradio as gr
@@ -43,8 +44,26 @@ GPU_INFRA_FALLBACK_CODES = {
     'HF_QUEUE_TIMEOUT',
     'HF_QUEUE_PROTOCOL',
     'HF_QUEUE_INCOMPLETE',
+    'GPU_OOM',
     'GPU_WORKER_ERROR',
 }
+REQUEST_TOTAL_BUDGET_SECONDS = 220
+
+
+def _chat_failure_code(error, default='MODEL_DRAFT_REJECTED'):
+    explicit = getattr(error, 'code', None)
+    if explicit:
+        return explicit
+    status = getattr(error, 'status', 502)
+    if status == 504:
+        return 'HF_QUEUE_TIMEOUT'
+    if status == 429:
+        return 'HF_GPU_QUOTA'
+    if status == 503:
+        return 'GPU_WORKER_ERROR'
+    if status == 422:
+        return 'INVALID_INPUT'
+    return default
 
 
 def checked(name, source, difficulty, excluded_json='[]'):
@@ -71,6 +90,11 @@ def gpu_quiz(name, source, difficulty, excluded, count, language='vi', source_qu
     except ChatFailure as error:
         # Convert inside the worker: ZeroGPU otherwise discards custom error text.
         raise gr.Error(str(error)) from error
+    except gr.Error:
+        raise
+    except Exception as error:
+        LOGGER.warning('GPU quiz worker error: %s', type(error).__name__)
+        raise gr.Error('GPU worker gặp sự cố tạm thời (GPU_WORKER_ERROR).') from error
 
 
 def submit(name, source, difficulty, excluded_json='[]', count=5, language='vi', source_questions_json='[]'):
@@ -98,7 +122,7 @@ def gpu_narration(payload):
         return {'ok': True, 'result': generate_draft(NARRATION_ENGINE, request)}
     except ChatFailure as error:
         return {'ok': False, 'error': {'status': error.status, 'detail': str(error),
-                                      'code': getattr(error, 'code', 'MODEL_DRAFT_REJECTED')}}
+                                      'code': _chat_failure_code(error)}}
     except Exception as error:
         LOGGER.warning('GPU narration worker error: %s', type(error).__name__)
         return {'ok': False, 'error': {'status': 503, 'detail': 'GPU worker gặp sự cố tạm thời.',
@@ -186,10 +210,11 @@ async def queued_quiz(body, x_service_key, count, ip_token=''):
     if body.mode != 'quiz': raise HTTPException(422, 'Space này chỉ triển khai mode quiz.')
     try: name, source, difficulty, excluded = checked(body.artifactName, body.sourceText, body.difficulty, json.dumps(body.excludeQuestions))
     except ValueError as error: raise HTTPException(422, str(error)) from error
+    gpu_duration = QUIZ_SINGLE_GPU_DURATION if count == 1 else QUIZ_BATCH_GPU_DURATION
     return await queued_result(PORT, 'tao_quiz', [
         name, source, difficulty, json.dumps(excluded, ensure_ascii=False), count, body.languageCode,
         json.dumps(body.sourceQuestions, ensure_ascii=False),
-    ], ip_token, timeout=210)
+    ], ip_token, timeout=max(45, gpu_duration + 20))
 
 
 async def queued_narration(body, x_service_key, ip_token=''):
@@ -240,7 +265,7 @@ async def direct_dedicated_gpu_narration(body, response):
         result = await asyncio.to_thread(generate_draft, NARRATION_ENGINE, body)
     except ChatFailure as error:
         raise HTTPException(error.status, str(error),
-                            headers={'X-AI-Error-Code': getattr(error, 'code', 'MODEL_DRAFT_REJECTED')}) from error
+                            headers={'X-AI-Error-Code': _chat_failure_code(error)}) from error
     response.headers['X-AI-Runtime'] = 'dedicated-gpu'
     return result
 
@@ -261,13 +286,14 @@ async def direct_dedicated_gpu_quiz(body, response, count):
         )
     except ChatFailure as error:
         raise HTTPException(error.status, str(error),
-                            headers={'X-AI-Error-Code': getattr(error, 'code', 'MODEL_DRAFT_REJECTED')}) from error
+                            headers={'X-AI-Error-Code': _chat_failure_code(error)}) from error
     response.headers['X-AI-Runtime'] = 'dedicated-gpu'
     return result
 
 
 @api.post('/api/v1/studio/drafts')
 async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_service_key: str = Header(default='')):
+    request_started = time.monotonic()
     if not KEY or not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
         raise HTTPException(401, 'Service key không hợp lệ.')
     if body.mode == 'quiz' and body.languageCode == 'en' and body.sourceQuestions:
@@ -289,7 +315,8 @@ async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_s
             return await direct_dedicated_gpu_narration(body, response)
         result = await direct_dedicated_gpu_quiz(body, response, 1)
         if result.get('generatedCount') != 1 or not result.get('complete'):
-            raise HTTPException(502, 'Chưa nhận được một câu hỏi hợp lệ.')
+            raise HTTPException(502, 'Chưa nhận được một câu hỏi hợp lệ.',
+                                headers={'X-AI-Error-Code': 'MODEL_DRAFT_REJECTED'})
         return result['questions'][0]
     try:
         if body.mode == 'narration':
@@ -298,28 +325,31 @@ async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_s
             return result
         result = await queued_quiz(body, x_service_key, 1, request.headers.get('x-ip-token', ''))
         if result.get('generatedCount') != 1 or not result.get('complete'):
-            raise HTTPException(502, 'Chưa nhận được một câu hỏi hợp lệ.')
+            raise HTTPException(502, 'Chưa nhận được một câu hỏi hợp lệ.',
+                                headers={'X-AI-Error-Code': 'MODEL_DRAFT_REJECTED'})
         response.headers['X-AI-Runtime'] = 'zerogpu'
         return result['questions'][0]
     except HTTPException as error:
         if (error.headers or {}).get('X-AI-Error-Code') not in GPU_INFRA_FALLBACK_CODES:
             raise
-    return await cpu_draft(body, response)
+    remaining_budget = max(45.0, REQUEST_TOTAL_BUDGET_SECONDS - (time.monotonic() - request_started))
+    return await cpu_draft(body, response, budget_seconds=remaining_budget)
     # Existing BE/FE requests one item at a time with prior questions excluded.
     # Preserve that contract rather than unexpectedly returning an array here.
 
-async def cpu_draft(body, response, count=None):
+async def cpu_draft(body, response, count=None, budget_seconds=170):
     try:
-        result = await asyncio.to_thread(CPU_STUDIO.generate, body, count)
+        result = await asyncio.to_thread(CPU_STUDIO.generate, body, count, budget_seconds=budget_seconds)
     except ChatFailure as error:
         raise HTTPException(error.status, str(error),
-                            headers={'X-AI-Error-Code': getattr(error, 'code', 'CPU_STUDIO_FAILED')}) from error
+                            headers={'X-AI-Error-Code': _chat_failure_code(error, default='CPU_STUDIO_FAILED')}) from error
     response.headers['X-AI-Runtime'] = 'onnx-cpu'
     return result
 
 
 @api.post('/api/v1/studio/quiz-sets')
 async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Response, x_service_key: str = Header(default='')):
+    request_started = time.monotonic()
     if not KEY or not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
         raise HTTPException(401, 'Service key không hợp lệ.')
     partial_cpu_translation = None
@@ -346,7 +376,8 @@ async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Respon
                 return partial_cpu_translation
             raise
     try:
-        return await cpu_draft(body, response, body.count)
+        remaining_budget = max(45.0, REQUEST_TOTAL_BUDGET_SECONDS - (time.monotonic() - request_started))
+        return await cpu_draft(body, response, body.count, budget_seconds=remaining_budget)
     except HTTPException:
         if partial_cpu_translation is not None:
             response.headers['X-AI-Runtime'] = 'cpu-translator'

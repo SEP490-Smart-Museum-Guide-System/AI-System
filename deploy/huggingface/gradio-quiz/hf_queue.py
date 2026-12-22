@@ -13,11 +13,13 @@ def _classify_reason_hint(text):
     for tag, markers in (
         ('quota', ('quota', 'gpu time', 'daily limit')),
         ('duration', ('duration',)),
+        ('oom', ('out of memory', 'oom', 'tràn bộ nhớ')),
+        ('timeout', ('hết thời gian', 'timeout', 'timed out')),
+        ('busy', ('đang bận', 'busy')),
         ('auth', ('sign in', 'login', 'unauthenticated', 'unauthorized', 'token')),
         ('queue_full', ('queue full', 'queue is full', 'too many requests')),
-        ('no_gpu', ('no gpu', 'unavailable', 'capacity', 'busy', 'resource')),
-        ('timeout', ('timeout', 'timed out')),
-        ('worker_error', ('cuda', 'oom', 'out of memory', 'runtimeerror', 'exception', 'traceback')),
+        ('no_gpu', ('no gpu', 'unavailable', 'capacity', 'resource')),
+        ('worker_error', ('gpu_worker_error', 'cuda', 'runtimeerror', 'exception', 'traceback')),
     ):
         if any(marker in text for marker in markers):
             return tag
@@ -27,6 +29,8 @@ def _classify_reason_hint(text):
 def queue_failure(error):
     # Classify known infrastructure errors without logging source text, headers
     # or opaque exception bodies from third-party libraries.
+    # Infrastructure/OOM/timeout checks MUST precede content-rejection keywords
+    # so messages like "Đã hết thời gian tạo bộ câu hỏi..." still fall back to CPU.
     text = str(error or '').casefold()
     reason = _classify_reason_hint(text)
     if 'quota' in text or 'gpu time' in text or 'daily limit' in text:
@@ -35,6 +39,15 @@ def queue_failure(error):
     elif 'duration' in text and ('exceed' in text or 'larger' in text or 'maximum' in text):
         status, code = 503, 'HF_GPU_DURATION'
         detail = 'HF chưa cấp được lượt GPU với thời gian yêu cầu.'
+    elif any(word in text for word in ('out of memory', 'oom', 'tràn bộ nhớ')):
+        status, code = 503, 'GPU_OOM'
+        detail = 'GPU tạm tràn bộ nhớ. Hệ thống đang chuyển sang chế độ dự phòng.'
+    elif any(word in text for word in ('gpu_worker_error', 'cuda', 'đang bận', 'busy')):
+        status, code = 503, 'GPU_WORKER_ERROR'
+        detail = 'GPU worker đang bận hoặc gặp sự cố tạm thời.'
+    elif any(word in text for word in ('hết thời gian', 'timeout', 'timed out')):
+        status, code = 504, 'HF_QUEUE_TIMEOUT'
+        detail = 'HF phản hồi quá thời gian.'
     elif any(word in text for word in ('bản nháp', 'căn cứ', 'trích dẫn', 'câu hỏi', 'dữ kiện')):
         status, code = 502, 'MODEL_DRAFT_REJECTED'
         detail = 'Model chưa trả bản nháp đúng cấu trúc và trích dẫn. Chưa tạo kết quả.'
