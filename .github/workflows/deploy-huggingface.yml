@@ -10,6 +10,8 @@ on:
       - 'deploy/huggingface/gradio-guide/**'
       - 'deploy/huggingface/tests/**'
       - 'tools/prepare-hf-space.py'
+      - 'tools/deploy-hf-spaces.py'
+      - '.github/workflows/deploy-huggingface.yml'
   workflow_dispatch:
     inputs:
       service:
