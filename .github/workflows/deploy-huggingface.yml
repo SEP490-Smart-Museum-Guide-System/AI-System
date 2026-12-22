@@ -1,0 +1,71 @@
+name: Deploy AI to Hugging Face
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'AI Chat/app/**'
+      - 'AI Tour/app/**'
+      - 'deploy/huggingface/gradio-quiz/**'
+      - 'deploy/huggingface/gradio-guide/**'
+      - 'deploy/huggingface/tests/**'
+      - 'tools/prepare-hf-space.py'
+      - 'tools/deploy-hf-spaces.py'
+      - '.github/workflows/deploy-huggingface.yml'
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Space to deploy
+        type: choice
+        default: all
+        options: [all, quiz, guide]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smgs-huggingface-production
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      services: ${{ steps.plan.outputs.services }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select deployment targets
+        id: plan
+        env:
+          REQUESTED_SERVICE: ${{ inputs.service || 'all' }}
+        run: |
+          test "$GITHUB_REF" = 'refs/heads/main' || { echo 'Deploy from main only'; exit 1; }
+          python -c 'import os,json; s=os.environ["REQUESTED_SERVICE"]; print("services="+json.dumps(["quiz","guide"] if s=="all" else [s]))' >> "$GITHUB_OUTPUT"
+      - name: Install test dependencies
+        run: python -m pip install 'fastapi>=0.115' 'pydantic>=2,<3' httpx numpy
+      - name: Run Hugging Face regression tests
+        run: python -m unittest discover -s deploy/huggingface/tests -v
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.test.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Hugging Face Hub client
+        run: python -m pip install 'huggingface-hub>=1.16,<2'
+      - name: Publish ${{ matrix.service }} Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python tools/deploy-hf-spaces.py '${{ matrix.service }}'

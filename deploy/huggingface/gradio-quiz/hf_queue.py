@@ -1,12 +1,15 @@
 """Read Gradio queue failures instead of losing them as simple-API data:null."""
+import asyncio
 import json
 import logging
+import time
 import uuid
 
 import httpx
 from fastapi import HTTPException
 
 LOGGER = logging.getLogger(__name__)
+_FN_INDEX_CACHE = {}
 
 
 def _classify_reason_hint(text):
@@ -58,30 +61,72 @@ def queue_failure(error):
     return HTTPException(status, detail, headers={'X-AI-Error-Code': code})
 
 
-async def queued_result(port, api_name, data, ip_token='', timeout=180):
+async def _resolve_fn_index(client, port, api_name):
+    cached = _FN_INDEX_CACHE.get((port, api_name))
+    if cached is not None:
+        return cached
+    config = await client.get('/config')
+    config.raise_for_status()
+    for dep in config.json().get('dependencies', []):
+        name = dep.get('api_name')
+        if name:
+            _FN_INDEX_CACHE[(port, name)] = dep['id']
+    if (port, api_name) not in _FN_INDEX_CACHE:
+        raise StopIteration(api_name)
+    return _FN_INDEX_CACHE[(port, api_name)]
+
+
+async def queued_result(port, api_name, data, ip_token='', timeout=180, queue_wait_timeout=15):
     session = uuid.uuid4().hex
+    started_at = time.monotonic()
     try:
         async with httpx.AsyncClient(base_url=f'http://127.0.0.1:{port}', timeout=timeout, trust_env=False,
                                     headers={'x-ip-token': ip_token} if ip_token else {}) as client:
-            config = await client.get('/config')
-            config.raise_for_status()
-            function = next(dep['id'] for dep in config.json()['dependencies'] if dep.get('api_name') == api_name)
+            function = await _resolve_fn_index(client, port, api_name)
             joined = await client.post('/gradio_api/queue/join', json={'data': data, 'fn_index': function,
                                                                        'session_hash': session})
             if joined.status_code == 503:
                 raise queue_failure('queue full')
+            if joined.status_code >= 400:
+                _FN_INDEX_CACHE.pop((port, api_name), None)
             joined.raise_for_status()
             event = joined.json()['event_id']
             LOGGER.info('HF queue submitted api=%s event=%s hasIpToken=%s', api_name, event, bool(ip_token))
+            processing_started = False
             async with client.stream('GET', '/gradio_api/queue/data', params={'session_hash': session}) as response:
                 response.raise_for_status()
-                async for line in response.aiter_lines():
+                lines = response.aiter_lines()
+                while True:
+                    elapsed = time.monotonic() - started_at
+                    total_left = timeout - elapsed
+                    if total_left <= 0:
+                        raise httpx.TimeoutException('HF queue total timeout')
+                    if not processing_started and queue_wait_timeout:
+                        wait_left = queue_wait_timeout - elapsed
+                        if wait_left <= 0:
+                            LOGGER.warning('HF queue start wait exceeded api=%s waitSeconds=%.1f', api_name, elapsed)
+                            raise httpx.TimeoutException('HF queue start timeout')
+                        step_timeout = min(total_left, wait_left)
+                    else:
+                        step_timeout = total_left
+                    try:
+                        line = await asyncio.wait_for(lines.__anext__(), timeout=step_timeout)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError as exc:
+                        if not processing_started:
+                            LOGGER.warning('HF queue start wait timed out api=%s waitSeconds=%.1f', api_name, time.monotonic() - started_at)
+                        raise httpx.TimeoutException('HF queue stream timeout') from exc
                     if not line.startswith('data: '):
                         continue
                     message = json.loads(line[6:])
                     if message.get('event_id') not in (None, event):
                         continue
-                    if message.get('msg') == 'process_completed':
+                    msg_type = message.get('msg')
+                    if msg_type in ('process_starts', 'process_generating'):
+                        processing_started = True
+                        continue
+                    if msg_type == 'process_completed':
                         output = message.get('output', {})
                         if message.get('success') is not True:
                             raise queue_failure(output.get('error'))
@@ -89,10 +134,11 @@ async def queued_result(port, api_name, data, ip_token='', timeout=180):
                         if isinstance(result, list) and len(result) == 1 and isinstance(result[0], dict):
                             return result[0]
                         break
-                    if message.get('msg') in ('unexpected_error', 'server_stopped'):
+                    if msg_type in ('unexpected_error', 'server_stopped'):
                         raise queue_failure(message.get('message'))
     except httpx.TimeoutException as error:
         raise HTTPException(504, 'HF phản hồi quá thời gian.', headers={'X-AI-Error-Code': 'HF_QUEUE_TIMEOUT'}) from error
     except (httpx.HTTPError, ValueError, KeyError, StopIteration) as error:
+        _FN_INDEX_CACHE.pop((port, api_name), None)
         raise HTTPException(502, 'Hàng đợi HF chưa trả dữ liệu hợp lệ.', headers={'X-AI-Error-Code': 'HF_QUEUE_PROTOCOL'}) from error
     raise HTTPException(502, 'Chưa nhận được bản nháp hoàn chỉnh từ HF.', headers={'X-AI-Error-Code': 'HF_QUEUE_INCOMPLETE'})

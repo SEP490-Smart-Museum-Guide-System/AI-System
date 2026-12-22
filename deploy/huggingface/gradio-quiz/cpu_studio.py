@@ -14,12 +14,26 @@ from quiz_set import generate_quiz_set
 LOGGER = logging.getLogger(__name__)
 MODEL_ID = 'onnx-community/Qwen2.5-1.5B-Instruct'
 REVISION = 'd54957e3af1be04546436e874a60fe386041b244'
-NARRATION_MODEL_ID = 'onnx-community/Qwen3-4B-Instruct-2507-ONNX'
-NARRATION_REVISION = '2bdfea4417ee390519508a6bc7dfbc36f3572981'
+# Share the fast 1.5B ONNX model for CPU narration fallback by default (~3-4x faster
+# and avoids loading a second 3.5 GB model on top of the 8 GB PyTorch checkpoint).
+# Set SMGS_CPU_NARRATION_MODEL_ID / SMGS_CPU_NARRATION_REVISION to override.
+NARRATION_MODEL_ID = os.environ.get('SMGS_CPU_NARRATION_MODEL_ID', MODEL_ID)
+NARRATION_REVISION = os.environ.get('SMGS_CPU_NARRATION_REVISION', REVISION if NARRATION_MODEL_ID == MODEL_ID else None)
 # BE/frontend requests time out at 240s; a 60s queue wait plus the 170s CPU
 # inference budget leaves a small response margin for the active request.
 CPU_SLOT_WAIT_SECONDS = 60
 MAX_CPU_QUEUE_WAITERS = 8
+
+
+def _detect_cpu_threads():
+    env_val = os.environ.get('SMGS_CPU_THREADS')
+    if env_val:
+        return max(1, min(int(env_val), 8))
+    try:
+        available = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        available = os.cpu_count() or 2
+    return max(1, min(available, 6))
 
 
 class _BudgetedEngine:
@@ -29,6 +43,7 @@ class _BudgetedEngine:
         self._engine = engine
         self.lock = engine.lock
         self.draft_budget_seconds = budget_seconds
+        self.fast_constrained = getattr(engine, 'fast_constrained', False)
 
     def generate_json(self, prompt, validator, **kwargs):
         kwargs['deadline_seconds'] = min(kwargs.get('deadline_seconds') or self.draft_budget_seconds, self.draft_budget_seconds)
@@ -37,6 +52,7 @@ class _BudgetedEngine:
 
 class CpuStudio:
     def __init__(self, loader=None, translator=None):
+        self._custom_loader = loader
         self._loader = loader or self._load
         self._narration_loader = loader or self._load_narration
         self._translator = translator
@@ -56,22 +72,32 @@ class CpuStudio:
 
     @staticmethod
     def _load_model(model_id, revision, prose=False):
-        path = snapshot_download(model_id, revision=revision, token=False,
-            allow_patterns=['onnx/model_q4.onnx*', 'config.json', 'generation_config.json',
-                            'tokenizer.json', 'tokenizer_config.json'])
-        cpu_threads = max(1, min(int(os.environ.get('SMGS_CPU_THREADS', min(max(os.cpu_count() or 2, 2), 6))), 8))
-        engine = OnnxChat(path, threads=cpu_threads, max_input_tokens=4096, max_new_tokens=768, deadline_seconds=170)
+        dl_kwargs = {
+            'token': False,
+            'allow_patterns': ['onnx/model_q4.onnx*', 'config.json', 'generation_config.json',
+                               'tokenizer.json', 'tokenizer_config.json'],
+        }
+        if revision:
+            dl_kwargs['revision'] = revision
+        path = snapshot_download(model_id, **dl_kwargs)
+        cpu_threads = _detect_cpu_threads()
+        engine = OnnxChat(path, threads=cpu_threads, max_input_tokens=4096, max_new_tokens=384, deadline_seconds=170)
 
         class Adapter:
             lock = engine.lock
             draft_budget_seconds = 170
+            fast_constrained = True
             def generate_json(self, prompt, validator, **kwargs):
-                # Preserve greedy quiz decoding. Narration alone opts into
-                # bounded prose sampling/minimum length, matching the GPU path.
-                if not prose:
+                # Preserve greedy quiz decoding (prefix starts with '{'). Narration
+                # (empty prefix) keeps bounded repetition penalty/prose settings even
+                # when sharing the fast 1.5B ONNX model on CPU.
+                is_prose = prose or not kwargs.get('prefix')
+                if not is_prose:
                     kwargs.pop('temperature', None)
                     kwargs.pop('seed', None)
                     kwargs.pop('repetition_penalty', None)
+                if kwargs.get('max_new_tokens'):
+                    kwargs['max_new_tokens'] = min(kwargs['max_new_tokens'], 384)
                 kwargs['deadline_seconds'] = min(kwargs.get('deadline_seconds') or 170, 170)
                 return engine.generate_json(prompt, validator, **kwargs)
         return Adapter()
@@ -121,12 +147,18 @@ class CpuStudio:
         LOGGER.warning('CPU draft started mode=%s sourceChars=%d queueWaitSeconds=%.1f budgetSeconds=%.1f',
                        body.mode, len(body.sourceText), queue_wait, total_budget)
         try:
-            attribute = '_narration_engine' if body.mode == 'narration' else '_engine'
+            share_single_model = (
+                self._custom_loader is None
+                and NARRATION_MODEL_ID == MODEL_ID
+                and NARRATION_REVISION == REVISION
+            )
+            attribute = '_engine' if (share_single_model or body.mode != 'narration') else '_narration_engine'
             engine = getattr(self, attribute)
             if engine is None:
                 LOGGER.warning('Loading pinned CPU studio model; no GPU quota is used')
                 try:
-                    engine = (self._narration_loader if body.mode == 'narration' else self._loader)()
+                    loader = self._loader if attribute == '_engine' else self._narration_loader
+                    engine = loader()
                     setattr(self, attribute, engine)
                 except Exception as error:
                     LOGGER.error('CPU model initialization failed type=%s', type(error).__name__)

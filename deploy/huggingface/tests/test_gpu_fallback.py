@@ -222,17 +222,37 @@ class GpuFallbackTests(unittest.TestCase):
 
             # queued_quiz & queued_narration use bounded timeouts leaving room for CPU fallback inside 240s.
             timeouts = {}
-            async def capture_timeout(port, api_name, data, ip_token='', timeout=180):
-                timeouts[(api_name, len(data) if api_name == 'soan_thuyet_minh' else data[4])] = timeout
+            async def capture_timeout(port, api_name, data, ip_token='', timeout=180, queue_wait_timeout=15):
+                key = (api_name, len(data) if api_name == 'soan_thuyet_minh' else data[4])
+                timeouts[key] = (timeout, queue_wait_timeout)
                 return {'ok': True, 'result': fake_narration} if api_name == 'soan_thuyet_minh' else fake_batch
 
             with patch.object(entry, 'queued_result', side_effect=capture_timeout):
                 await entry.queued_narration(narration_payload, 'test-key')
                 await entry.queued_quiz(batch_payload, 'test-key', 1)
                 await entry.queued_quiz(batch_payload, 'test-key', 5)
-            self.assertEqual(timeouts[('soan_thuyet_minh', 5)], max(45, entry.NARRATION_GPU_DURATION + 20))
-            self.assertEqual(timeouts[('tao_quiz', 1)], max(45, entry.QUIZ_SINGLE_GPU_DURATION + 20))
-            self.assertEqual(timeouts[('tao_quiz', 5)], max(45, entry.QUIZ_BATCH_GPU_DURATION + 20))
+            self.assertEqual(timeouts[('soan_thuyet_minh', 5)], (max(45, entry.NARRATION_GPU_DURATION + 20), entry.QUEUE_WAIT_TIMEOUT_SECONDS))
+            self.assertEqual(timeouts[('tao_quiz', 1)], (max(45, entry.QUIZ_SINGLE_GPU_DURATION + 20), entry.QUEUE_WAIT_TIMEOUT_SECONDS))
+            self.assertEqual(timeouts[('tao_quiz', 5)], (max(45, entry.QUIZ_BATCH_GPU_DURATION + 20), entry.QUEUE_WAIT_TIMEOUT_SECONDS))
+
+            # ZeroGPU cooldown skips repeated GPU queue stalls and goes straight to CPU.
+            async def quota_fail(*a, **kw):
+                raise HTTPException(429, 'quota', headers={'X-AI-Error-Code': 'HF_GPU_QUOTA'})
+            entry.reset_zerogpu_cooldown()
+            with patch.object(entry, 'ZEROGPU_QUOTA_COOLDOWN_SECONDS', 120):
+                resp_trip = Response()
+                with patch.object(entry, 'queued_narration', side_effect=quota_fail), \
+                     patch.object(entry.CPU_STUDIO, 'generate', return_value=fake_narration):
+                    await entry.rest_quiz(narration_payload, req(), resp_trip, 'test-key')
+                self.assertGreater(entry.ready()['zerogpu_cooldown_remaining_seconds'], 0)
+                # Next request during cooldown MUST NOT even call queued_narration or queued_quiz.
+                resp_skip = Response()
+                with patch.object(entry, 'queued_narration', side_effect=AssertionError('should skip ZeroGPU during cooldown')), \
+                     patch.object(entry.CPU_STUDIO, 'generate', return_value=fake_narration):
+                    out_skip = await entry.rest_quiz(narration_payload, req(), resp_skip, 'test-key')
+                    self.assertEqual(out_skip, fake_narration)
+                    self.assertEqual(resp_skip.headers.get('X-AI-Runtime'), 'onnx-cpu')
+            entry.reset_zerogpu_cooldown()
 
             # English narration & quiz with sourceQuestions run purely on CPU translator without touching GPU.
             en_narration = entry.QuizPayload(
@@ -247,6 +267,59 @@ class GpuFallbackTests(unittest.TestCase):
                 self.assertEqual(resp_en.headers.get('X-AI-Runtime'), 'cpu-translator')
 
         asyncio.run(exercise())
+
+    def test_fast_constrained_cpu_quiz_and_historical_topics_skip_redundant_llm_calls(self):
+        from quiz_set import generate_quiz_set
+        from vi_en_translator import ViEnTranslator
+
+        class FastCpuNeverCall:
+            lock = threading.Lock()
+            fast_constrained = True
+
+            def generate_json(self, *args, **kwargs):
+                raise AssertionError('Constrained facts should resolve without CPU LLM calls')
+
+        basic_source = (
+            'Bình gốm được dùng để đựng nước. '
+            'Chất liệu là đất nung. '
+            'Miệng bình loe rộng. '
+            'Thân bình có hoa văn khắc chìm. '
+            'Bình được làm bằng kỹ thuật bàn xoay.'
+        )
+        res = generate_quiz_set(FastCpuNeverCall(), 'Bình gốm DEMO', basic_source, 'easy', [], 5)
+        self.assertTrue(res['complete'])
+        self.assertEqual(res['generatedCount'], 5)
+        self.assertEqual(res['distinctEvidenceCount'], 5)
+
+        # Historical museum prose resolves deterministically even without fast_constrained (both GPU & CPU).
+        class StrictNeverCall:
+            lock = threading.Lock()
+
+            def generate_json(self, *args, **kwargs):
+                raise AssertionError('Reviewed historical facts should not require LLM calls')
+
+        hist_source = (
+            'Trong thế kỷ XV–XVI, nghề sản xuất gốm phát triển mạnh, đặc biệt là dòng gốm hoa lam. '
+            'Các sản phẩm được xuất khẩu thông qua những tuyến thương mại hàng hải quốc tế. '
+            'Người thợ còn chế tác ấm hình chim phượng độc đáo. '
+            'Hiện vật được tìm thấy trong tàu cổ Cù Lao Chàm. '
+            'Tác phẩm góp phần giới thiệu di sản đến công chúng trong nước và quốc tế.'
+        )
+        hist_res = generate_quiz_set(StrictNeverCall(), 'Ấm gốm hoa lam', hist_source, 'medium', [], 5)
+        self.assertTrue(hist_res['complete'])
+        self.assertEqual(hist_res['generatedCount'], 5)
+
+        # Translator background pre-warm sets ready without blocking.
+        warmed = threading.Event()
+        class FakeMT:
+            def translate_batch(self, texts):
+                return texts
+        def loader():
+            warmed.set()
+            return FakeMT()
+        translator = ViEnTranslator(loader=loader)
+        translator.warm_async()
+        self.assertTrue(warmed.wait(timeout=2.0))
 
 
 if __name__ == '__main__':

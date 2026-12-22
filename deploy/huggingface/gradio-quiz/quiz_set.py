@@ -20,6 +20,7 @@ class DeadlineEngine:
     def __init__(self, engine, deadline, clock):
         self.engine, self.deadline, self.clock = engine, deadline, clock
         self.lock = engine.lock
+        self.fast_constrained = getattr(engine, 'fast_constrained', False)
 
     def generate_json(self, prompt, validator, **kwargs):
         remaining = self.deadline - self.clock()

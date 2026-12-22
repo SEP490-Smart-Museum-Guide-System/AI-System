@@ -19,17 +19,17 @@ def decoder_token(logits, generated, eos_ids, *, min_new_tokens=0, temperature=0
     import numpy as np
     if temperature <= 0 and repetition_penalty == 1 and len(generated) >= min_new_tokens:
         return int(np.argmax(logits))
-    scores = np.asarray(logits, dtype=np.float64).copy()
+    scores = np.asarray(logits, dtype=np.float32).copy()
     if repetition_penalty != 1 and generated:
         indices = list(set(generated))
-        scores[indices] = np.where(scores[indices] < 0, scores[indices] * repetition_penalty,
-                                   scores[indices] / repetition_penalty)
+        vals = scores[indices]
+        scores[indices] = np.where(vals < 0, vals * repetition_penalty, vals / repetition_penalty)
     if len(generated) < min_new_tokens:
         scores[list(eos_ids)] = -np.inf
     if temperature <= 0:
         return int(np.argmax(scores))
     candidates = np.argpartition(scores, -min(20, len(scores)))[-min(20, len(scores)):]
-    scaled = scores[candidates] / temperature
+    scaled = scores[candidates].astype(np.float64) / temperature
     weights = np.exp(scaled - np.max(scaled))
     return int(rng.choice(candidates, p=weights / weights.sum()))
 

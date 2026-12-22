@@ -148,10 +148,28 @@ class ViEnTranslator:
         self._loader = loader or (lambda: _TransformersBatchTranslator(self.model_id, self.revision))
         self._backend = None
         self._lock = threading.Lock()
+        self._warming = False
 
     @property
     def ready(self):
         return self._backend is not None
+
+    def warm_async(self):
+        """Pre-load the lightweight CPU translator in the background while VI is running."""
+        if self._backend is not None or self._warming:
+            return
+        self._warming = True
+
+        def _warm():
+            try:
+                with self._lock:
+                    self._get_backend()
+            except Exception as error:
+                LOGGER.warning('Background translator pre-warm skipped: %s', type(error).__name__)
+            finally:
+                self._warming = False
+
+        threading.Thread(target=_warm, name='smgs-translator-warm', daemon=True).start()
 
     def _get_backend(self):
         if self._backend is None:

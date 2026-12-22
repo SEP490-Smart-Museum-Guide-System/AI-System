@@ -198,9 +198,7 @@ def question_guidance(name, quote):
 # restate a fixed question only adds latency and creates another rejection path.
 # The answer and evidence still come verbatim from the reviewed source, and the
 # normal draft and diversity validators still run before a question is accepted.
-DETERMINISTIC_HISTORICAL_TOPICS = {
-    'discoverers', 'discovery_year', 'site_alias', 'site_length', 'site_area', 'site_elevation',
-}
+DETERMINISTIC_HISTORICAL_TOPICS = {topic for topic, *_ in HISTORICAL_FACTS}
 
 
 def validate_language(candidate, source, name):

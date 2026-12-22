@@ -48,6 +48,29 @@ GPU_INFRA_FALLBACK_CODES = {
     'GPU_WORKER_ERROR',
 }
 REQUEST_TOTAL_BUDGET_SECONDS = 220
+QUEUE_WAIT_TIMEOUT_SECONDS = max(5, min(int(os.environ.get('SMGS_QUEUE_WAIT_TIMEOUT', '15')), 60))
+_ON_HF_SPACE = bool(os.environ.get('SPACE_ID'))
+ZEROGPU_QUOTA_COOLDOWN_SECONDS = max(0, int(os.environ.get('SMGS_ZEROGPU_QUOTA_COOLDOWN_SECONDS', '180' if _ON_HF_SPACE else '0')))
+ZEROGPU_FAIL_COOLDOWN_SECONDS = max(0, int(os.environ.get('SMGS_ZEROGPU_FAIL_COOLDOWN_SECONDS', '60' if _ON_HF_SPACE else '0')))
+PREWARM_TRANSLATOR = os.environ.get('SMGS_PREWARM_TRANSLATOR', '1' if _ON_HF_SPACE else '0').strip().lower() in {'1', 'true', 'yes'}
+_ZEROGPU_COOLDOWN_UNTIL = 0.0
+
+
+def _zerogpu_cooldown_remaining():
+    return max(0.0, _ZEROGPU_COOLDOWN_UNTIL - time.monotonic())
+
+
+def _trip_zerogpu_cooldown(error_code):
+    global _ZEROGPU_COOLDOWN_UNTIL
+    seconds = ZEROGPU_QUOTA_COOLDOWN_SECONDS if error_code == 'HF_GPU_QUOTA' else ZEROGPU_FAIL_COOLDOWN_SECONDS
+    if seconds > 0:
+        _ZEROGPU_COOLDOWN_UNTIL = max(_ZEROGPU_COOLDOWN_UNTIL, time.monotonic() + seconds)
+        LOGGER.warning('ZeroGPU cooldown active seconds=%d code=%s', seconds, error_code)
+
+
+def reset_zerogpu_cooldown():
+    global _ZEROGPU_COOLDOWN_UNTIL
+    _ZEROGPU_COOLDOWN_UNTIL = 0.0
 
 
 def _chat_failure_code(error, default='MODEL_DRAFT_REJECTED'):
@@ -178,6 +201,7 @@ def ready():
         'attn_implementation': getattr(ENGINE, 'attn_implementation', None),
         'studio_modes': ['quiz', 'narration'],
         'cpu_fallback_enabled': not DEDICATED_GPU, 'cpu_model_loaded': CPU_STUDIO.ready,
+        'zerogpu_cooldown_remaining_seconds': round(_zerogpu_cooldown_remaining(), 1),
         'translator_model': TRANSLATOR.model_id, 'translator_ready': TRANSLATOR.ready,
         'narration_model': NARRATION_MODEL_ID,
         'note': 'Dedicated GPU active — direct CUDA inference.' if DEDICATED_GPU else 'Readiness does not guarantee available ZeroGPU quota.'}
@@ -214,7 +238,7 @@ async def queued_quiz(body, x_service_key, count, ip_token=''):
     return await queued_result(PORT, 'tao_quiz', [
         name, source, difficulty, json.dumps(excluded, ensure_ascii=False), count, body.languageCode,
         json.dumps(body.sourceQuestions, ensure_ascii=False),
-    ], ip_token, timeout=max(45, gpu_duration + 20))
+    ], ip_token, timeout=max(45, gpu_duration + 20), queue_wait_timeout=QUEUE_WAIT_TIMEOUT_SECONDS)
 
 
 async def queued_narration(body, x_service_key, ip_token=''):
@@ -227,6 +251,7 @@ async def queued_narration(body, x_service_key, ip_token=''):
         [body.artifactName, body.sourceText, body.audience, body.tone, body.languageCode],
         ip_token,
         timeout=max(45, NARRATION_GPU_DURATION + 20),
+        queue_wait_timeout=QUEUE_WAIT_TIMEOUT_SECONDS,
     )
     if result.get('ok') is True:
         return result['result']
@@ -296,6 +321,8 @@ async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_s
     request_started = time.monotonic()
     if not KEY or not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
         raise HTTPException(401, 'Service key không hợp lệ.')
+    if PREWARM_TRANSLATOR and body.languageCode == 'vi':
+        TRANSLATOR.warm_async()
     if body.mode == 'quiz' and body.languageCode == 'en' and body.sourceQuestions:
         try:
             translated = await translate_quiz_on_cpu(body, response, 1)
@@ -318,6 +345,8 @@ async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_s
             raise HTTPException(502, 'Chưa nhận được một câu hỏi hợp lệ.',
                                 headers={'X-AI-Error-Code': 'MODEL_DRAFT_REJECTED'})
         return result['questions'][0]
+    if _zerogpu_cooldown_remaining() > 0:
+        return await cpu_draft(body, response, budget_seconds=REQUEST_TOTAL_BUDGET_SECONDS)
     try:
         if body.mode == 'narration':
             result = await queued_narration(body, x_service_key, request.headers.get('x-ip-token', ''))
@@ -330,8 +359,10 @@ async def rest_quiz(body: QuizPayload, request: Request, response: Response, x_s
         response.headers['X-AI-Runtime'] = 'zerogpu'
         return result['questions'][0]
     except HTTPException as error:
-        if (error.headers or {}).get('X-AI-Error-Code') not in GPU_INFRA_FALLBACK_CODES:
+        error_code = (error.headers or {}).get('X-AI-Error-Code')
+        if error_code not in GPU_INFRA_FALLBACK_CODES:
             raise
+        _trip_zerogpu_cooldown(error_code)
     remaining_budget = max(45.0, REQUEST_TOTAL_BUDGET_SECONDS - (time.monotonic() - request_started))
     return await cpu_draft(body, response, budget_seconds=remaining_budget)
     # Existing BE/FE requests one item at a time with prior questions excluded.
@@ -352,6 +383,8 @@ async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Respon
     request_started = time.monotonic()
     if not KEY or not secrets.compare_digest(x_service_key.encode(), KEY.encode()):
         raise HTTPException(401, 'Service key không hợp lệ.')
+    if PREWARM_TRANSLATOR and body.languageCode == 'vi':
+        TRANSLATOR.warm_async()
     partial_cpu_translation = None
     if body.mode == 'quiz' and body.languageCode == 'en' and body.sourceQuestions:
         try:
@@ -365,16 +398,19 @@ async def rest_quiz_set(body: QuizSetPayload, request: Request, response: Respon
         return await cpu_draft(body, response, body.count)
     if DEDICATED_GPU:
         return await direct_dedicated_gpu_quiz(body, response, body.count)
-    try:
-        result = await queued_quiz(body, x_service_key, body.count, request.headers.get('x-ip-token', ''))
-        response.headers['X-AI-Runtime'] = 'zerogpu'
-        return result
-    except HTTPException as error:
-        if (error.headers or {}).get('X-AI-Error-Code') not in GPU_INFRA_FALLBACK_CODES:
-            if partial_cpu_translation is not None:
-                response.headers['X-AI-Runtime'] = 'cpu-translator'
-                return partial_cpu_translation
-            raise
+    if _zerogpu_cooldown_remaining() <= 0:
+        try:
+            result = await queued_quiz(body, x_service_key, body.count, request.headers.get('x-ip-token', ''))
+            response.headers['X-AI-Runtime'] = 'zerogpu'
+            return result
+        except HTTPException as error:
+            error_code = (error.headers or {}).get('X-AI-Error-Code')
+            if error_code not in GPU_INFRA_FALLBACK_CODES:
+                if partial_cpu_translation is not None:
+                    response.headers['X-AI-Runtime'] = 'cpu-translator'
+                    return partial_cpu_translation
+                raise
+            _trip_zerogpu_cooldown(error_code)
     try:
         remaining_budget = max(45.0, REQUEST_TOTAL_BUDGET_SECONDS - (time.monotonic() - request_started))
         return await cpu_draft(body, response, body.count, budget_seconds=remaining_budget)

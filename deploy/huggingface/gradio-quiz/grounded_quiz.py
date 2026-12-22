@@ -188,11 +188,20 @@ def generate_grounded_question(engine, name, source, difficulty, excluded, passa
     quote = passages[target_index]
     guidance = question_guidance(name, quote)
     constrained = bool(guidance['answer'] and len(guidance['distractors']) >= 3)
-    if constrained and guidance['topic'] in DETERMINISTIC_HISTORICAL_TOPICS:
-        # These are literal, structured facts (measurements, dates, aliases,
-        # named discoverers). Use a reviewed template and source-grounded
-        # answer directly instead of spending a GPU generation on a predictable
-        # question stem that can still be rejected by the same validators.
+    excluded_norm = {norm(x) for x in (excluded or [])}
+    can_use_reviewed_stem = (
+        constrained
+        and bool(guidance['question'])
+        and norm(guidance['question']) not in excluded_norm
+        and (
+            guidance['topic'] in DETERMINISTIC_HISTORICAL_TOPICS
+            or bool(getattr(engine, 'fast_constrained', False))
+        )
+    )
+    if can_use_reviewed_stem:
+        # Literal, source-grounded museum facts already have a reviewed question stem,
+        # verbatim answer span, and verified Vietnamese distractors. Skip redundant LLM
+        # paraphrasing while still running the full grounding & diversity validators.
         candidate = with_options(guidance['question'], name, quote, guidance)
         return validate_indexed_question(candidate, source, passages, target_index, excluded, name)
     fields = {
