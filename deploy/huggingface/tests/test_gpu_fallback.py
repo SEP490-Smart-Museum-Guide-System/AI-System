@@ -325,6 +325,7 @@ class GpuFallbackTests(unittest.TestCase):
         from grounded_quiz import evidence_passages
         from quiz_quality import CandidateFailure, question_guidance
         from quiz_set import generate_quiz_set
+        from vi_en_translator import ViEnTranslator
 
         text = (
             'Quý khách hãy cùng nhìn vào chiếc bình gốm hoa nâu này – một hiện vật có hình dáng rất khác biệt, '
@@ -338,9 +339,34 @@ class GpuFallbackTests(unittest.TestCase):
         self.assertEqual(len(passages), 3)
         self.assertFalse(any(len(p.split()) < 4 for p in passages), passages)
         self.assertEqual(question_guidance('test', passages[0])['answer'], 'gốm hoa nâu')
-        self.assertEqual(question_guidance('test', passages[1])['answer'], 'thủ công')
+        self.assertEqual(question_guidance('test', passages[1])['answer'], 'từng phần được làm riêng rồi ghép lại')
 
-        # single_attempt_quiz limits each failing unconstrained passage to 1 attempt on CPU fallback.
+        # 3-paragraph narration containing 5+ distinct verifiable facts now generates full 5/5 with 0 LLM calls.
+        class FastCpuNeverCall:
+            lock = threading.Lock()
+            fast_constrained = True
+            single_attempt_quiz = True
+
+            def generate_json(self, prompt, validator, **kwargs):
+                raise AssertionError('Multi-fact museum narration should reach 5/5 without extra CPU LLM calls')
+
+        res = generate_quiz_set(FastCpuNeverCall(), 'Bình gốm hoa nâu', text, 'medium', [], 5)
+        self.assertTrue(res['complete'])
+        self.assertEqual(res['generatedCount'], 5)
+        self.assertEqual(len({q['question'] for q in res['questions']}), 5)
+        for q in res['questions']:
+            self.assertEqual(len(q['options']), 4)
+            self.assertIn(q['options'][q['correctIndex']].casefold(), q['evidenceQuote'].casefold())
+
+        # Shared-quote questions translate 5/5 cleanly to English via CPU translator.
+        class FakeMT:
+            def translate_batch(self, texts):
+                return [f'EN: {t}' for t in texts]
+        en_res = ViEnTranslator(loader=FakeMT).translate_quiz_set('Bình gốm hoa nâu', text, res['questions'], [], 5)
+        self.assertTrue(en_res['complete'])
+        self.assertEqual(en_res['generatedCount'], 5)
+
+        # single_attempt_quiz still limits failing unconstrained passages to 1 attempt on CPU fallback.
         calls = []
         class SingleAttemptCpu:
             lock = threading.Lock()
@@ -351,8 +377,9 @@ class GpuFallbackTests(unittest.TestCase):
                 calls.append(prompt)
                 raise CandidateFailure('grounding', 'bad draft')
 
-        res = generate_quiz_set(SingleAttemptCpu(), 'test', text, 'medium', [], 5)
-        self.assertEqual(res['generatedCount'], 2)
+        unconstrained_text = 'Hiện vật được bảo quản cẩn thận trong tủ kính trung tâm tại phòng trưng bày tầng hai.'
+        with self.assertRaises(CandidateFailure):
+            generate_quiz_set(SingleAttemptCpu(), 'Hiện vật', unconstrained_text, 'medium', [], 1)
         self.assertEqual(len(calls), 1)
 
         # Any 502 CandidateFailure emits MODEL_DRAFT_REJECTED and strips internal prompt tokens.

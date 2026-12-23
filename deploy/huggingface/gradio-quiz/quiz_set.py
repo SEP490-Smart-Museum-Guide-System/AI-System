@@ -4,7 +4,7 @@ import logging
 from app.engine import ChatFailure
 from app.studio import batch_english_questions, english_question, norm
 from grounded_quiz import evidence_passages, generate_grounded_question, validate_source_question
-from quiz_quality import DiversityGuard, evidence_order, question_guidance
+from quiz_quality import DiversityGuard, all_fact_guidances, evidence_order, question_guidance
 
 
 ENGLISH_STEMS = {
@@ -136,7 +136,16 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
                 logging.getLogger(__name__).warning('Dedicated translator fallback: %s', type(error).__name__)
         if len(questions) < count:
             validated_sources, _ = _validated_source_questions(source_questions, source, count)
-            remaining_sources = [q for q in validated_sources if q['evidenceQuote'] not in used_evidence]
+            used_quote_counts = {}
+            for q in questions:
+                used_quote_counts[q['evidenceQuote']] = used_quote_counts.get(q['evidenceQuote'], 0) + 1
+            remaining_sources = []
+            for q in validated_sources:
+                quote_key = q['evidenceQuote']
+                if used_quote_counts.get(quote_key, 0) > 0:
+                    used_quote_counts[quote_key] -= 1
+                    continue
+                remaining_sources.append(q)
             if remaining_sources:
                 translated, last_error = _translate_candidates(bounded, name, remaining_sources, [*excluded, *(q['question'] for q in questions)])
                 questions.extend(translated)
@@ -188,6 +197,69 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
                 feedback = {'code': getattr(error, 'code', 'invalid_draft'), 'message': str(error)}
         if fatal:
             break
+
+    # Pass 2A: If compound museum sentences contain multiple distinct verifiable facts
+    # (e.g., ceramic line + dynasty + design form in one sentence), extract remaining
+    # structured facts without calling the LLM so 3-paragraph narrations still reach 5/5.
+    if not fatal and len(questions) + len(pending_vi) < count:
+        for target_index in order:
+            if len(questions) + len(pending_vi) >= count:
+                break
+            extra_guidances = all_fact_guidances(name, passages[target_index])
+            for extra in extra_guidances:
+                if len(questions) + len(pending_vi) >= count:
+                    break
+                previous = [*excluded, *(q['question'] for q in questions), *(q['question'] for q in pending_vi)]
+                previous_norm = {norm(q) for q in previous}
+                if not extra.get('question') or norm(extra['question']) in previous_norm:
+                    continue
+                try:
+                    question, evidence_index = generate_grounded_question(
+                        bounded, name, source, difficulty, previous, passages,
+                        target_index, 1, None, guidance_override=extra,
+                    )
+                    guard.accept(question, source_topic=extra['topic'])
+                    if language == 'vi':
+                        questions.append(question)
+                        used_evidence.append(evidence_index)
+                    else:
+                        pending_vi.append(question)
+                except ChatFailure as error:
+                    if error.status != 502:
+                        last_error = error
+                        fatal = True
+                        break
+            if fatal:
+                break
+
+    # Pass 2B: If still short of count, ask the LLM for an additional distinct detail
+    # from rich sentences (>= 18 words) that already yielded a grounded question,
+    # never re-running passages that already failed unconstrained generation in Pass 1.
+    if not fatal and len(questions) + len(pending_vi) < count and calls < max_calls:
+        rich_indices = [idx for idx in order if idx in used_evidence and len(passages[idx].split()) >= 18]
+        for target_index in rich_indices:
+            if len(questions) + len(pending_vi) >= count or calls >= max_calls:
+                break
+            previous = [*excluded, *(q['question'] for q in questions), *(q['question'] for q in pending_vi)]
+            calls += 1
+            try:
+                question, evidence_index = generate_grounded_question(
+                    bounded, name, source, difficulty, previous, passages,
+                    target_index, 1, None, force_unconstrained=True,
+                )
+                guard.accept(question, source_topic=None)
+                if language == 'vi':
+                    questions.append(question)
+                    used_evidence.append(evidence_index)
+                else:
+                    pending_vi.append(question)
+            except ChatFailure as error:
+                last_error = error
+                logging.getLogger(__name__).warning('Quiz secondary candidate rejected: passage=%d code=%s',
+                    target_index, getattr(error, 'code', error.status))
+                if error.status != 502:
+                    fatal = True
+                    break
 
     if language == 'en' and pending_vi:
         existing_en = [*excluded, *(q['question'] for q in questions)]

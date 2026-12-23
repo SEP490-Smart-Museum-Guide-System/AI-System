@@ -110,6 +110,18 @@ HISTORICAL_FACTS = (
     ('dynasty', r'(?:của|thuộc|vào|dưới)\s+(thời(?:\s+kỳ)?\s+(?:Lý\s*[–-]\s*Trần|Lý|Trần|Lê(?:\s+sơ|\s+Trung\s+hưng)?|Nguyễn|Mạc|Đinh|Tiền\s+Lê|Hồ|Tây\s+Sơn|Đông\s+Sơn|Chăm\s*pa|Óc\s+Eo))\b',
      'Theo tư liệu, hiện vật gắn với thời kỳ nào?',
      ('Thời nhà Nguyễn', 'Thời Tây Sơn', 'Thời Đông Sơn', 'Thời nhà Hồ', 'Thời nhà Mạc')),
+    ('design_form', r'(?:thiết\s+kế|tạo\s+hình|mang\s+hình\s+ảnh|hình\s+tượng)\s+(đầu người,\s*thân chim|đầu rồng,\s*thân cá|đầu Makara|chim phượng|rồng và hoa văn mây|quy hạc|hoa sen|sư tử)\b',
+     'Theo tư liệu, tạo hình đặc trưng của hiện vật mang hình ảnh nào?',
+     ('Hình cá chép hóa rồng', 'Hình voi chiến bằng đồng', 'Hình lá trúc đơn giản', 'Hình tứ linh chạm lộng')),
+    ('craft_assembly', r'\b(từng phần được làm riêng rồi ghép lại|các bộ phận được chế tác riêng rồi ghép lại|chế tác riêng rồi ghép lại|đúc đồng nguyên khối|đúc nguyên khối|chạm khắc thủ công|vuốt tay trên bàn xoay)\b',
+     'Theo tư liệu, các bộ phận của hiện vật được tạo tác như thế nào?',
+     ('Đúc khuôn công nghiệp hàng loạt', 'Ép máy liền khối không ghép nối', 'Cắt ghép bằng máy laser hiện đại', 'In 3D từ vật liệu tổng hợp')),
+    ('ritual_function', r'\b((?:những\s+)?(?:buổi\s+lễ|hoạt\s+động\s+nghi\s+lễ|nghi\s+lễ)\s+cung\s+đình(?:\s+(?:hoặc|và)\s+(?:nghi\s+lễ\s+)?tôn\s+giáo)?|nghi\s+lễ\s+tôn\s+giáo|tín\s+ngưỡng\s+dân\s+gian|thờ\s+cúng\s+tổ\s+tiên)\b',
+     'Theo tư liệu, hiện vật có thể từng gắn với hoạt động nào?',
+     ('Hoạt động sản xuất công nghiệp', 'Sinh hoạt trao đổi thương mại hiện đại', 'Công cụ đo đạc hàng hải', 'Dụng cụ luyện kim thời chiến')),
+    ('glaze_coat', r'(?:phủ\s+lớp|tráng\s+lớp|phủ|tráng)\s+(men ngọc trong suốt|men ngọc|men rạn|men trắng ngà|men nâu|men lam|sơn son thếp vàng)\b',
+     'Theo tư liệu, bề mặt hiện vật được phủ lớp nào?',
+     ('Phủ sơn công nghiệp bóng mờ', 'Tráng nhựa tổng hợp trong suốt', 'Mạ crôm chống gỉ', 'Phủ vecni nhân tạo')),
     ('owner_user', r'(?:từng được|được)\s+((?:ông|bà|đồng chí|anh hùng|chiến sĩ)\s+'
      rf'(?-i:{CAPITALIZED_WORD}(?: {CAPITALIZED_WORD}){{1,4}}))',
      'Theo tư liệu, hiện vật từng gắn liền với hoặc được ai sử dụng?',
@@ -130,17 +142,25 @@ HISTORICAL_FACTS = (
 )
 
 
-def historical_guidance(quote):
+def all_historical_guidances(quote):
+    results = []
+    seen_topics = set()
     for topic, pattern, question, alternatives in HISTORICAL_FACTS:
+        if topic in seen_topics:
+            continue
         match = re.search(pattern, quote, re.I)
         if match:
             answer = match.group(1).strip().rstrip(' ,;')
-            # Historical alias records often list two names joined by "hay";
-            # keep the full literal phrase as one answer, without rewriting it.
-            pool = [value for value in alternatives if norm(value) not in norm(quote)]
+            pool = [value for value in alternatives if norm(value) not in norm(quote) and norm(value) != norm(answer)]
             if len(pool) >= 3:
-                return {'topic': topic, 'question': question, 'answer': answer, 'distractors': pool}
-    return None
+                seen_topics.add(topic)
+                results.append({'topic': topic, 'question': question, 'answer': answer, 'distractors': pool})
+    return results
+
+
+def historical_guidance(quote):
+    matches = all_historical_guidances(quote)
+    return matches[0] if matches else None
 
 
 HISTORICAL_QUESTIONS = (
@@ -150,6 +170,10 @@ HISTORICAL_QUESTIONS = (
     ('audience', r'công chúng nào|những ai|đối tượng nào|đến ai|tới ai|cho ai'),
     ('ceramic_type', r'(?:dòng|loại) gốm (?:nào|gì)'),
     ('dynasty', r'(?:thời kỳ|triều đại|giai đoạn|thời) nào'),
+    ('design_form', r'tạo hình[^?]{0,35}(?:nào|gì)|mang hình ảnh nào'),
+    ('craft_assembly', r'tạo tác như thế nào|bộ phận[^?]{0,35}(?:như thế nào|ra sao)'),
+    ('ritual_function', r'gắn với hoạt động nào|hoạt động (?:nào|gì)|nghi lễ nào'),
+    ('glaze_coat', r'phủ lớp nào|lớp men (?:nào|gì)'),
     ('owner_user', r'(?:được ai|gắn (?:với|liền với) ai|ai (?:đã |từng )?sử dụng|của ai|người nào)'),
     ('surface_condition', r'(?:dấu vết|tình trạng|bề mặt)[^?]{0,35}(?:nào|gì|ra sao)'),
     ('culture', r'văn hóa (?:nào|gì)|thuộc (?:nền )?văn hóa'),
@@ -158,10 +182,7 @@ HISTORICAL_QUESTIONS = (
 )
 
 
-def question_guidance(name, quote):
-    historical = historical_guidance(quote)
-    if historical:
-        return historical
+def _basic_guidance(name, quote):
     topic = facet(quote, name)
     stems = {
         'purpose':f'Theo tư liệu, {name} được dùng để làm gì?',
@@ -196,6 +217,25 @@ def question_guidance(name, quote):
     # Never constrain distractors when no answer span was extracted: forcing a
     # shape/material distractor pool on an unconstrained answer rejects valid drafts.
     return {'topic':topic,'question':stems.get(topic),'answer':answer,'distractors':pool if (answer and len(pool)>=3) else []}
+
+
+def question_guidance(name, quote):
+    historical = historical_guidance(quote)
+    if historical:
+        return historical
+    return _basic_guidance(name, quote)
+
+
+def all_fact_guidances(name, quote):
+    """Return every distinct verifiable fact guidance present in a compound sentence."""
+    items = list(all_historical_guidances(quote))
+    seen_topics = {item['topic'] for item in items}
+    seen_answers = {norm(item['answer']) for item in items if item.get('answer')}
+    basic = _basic_guidance(name, quote)
+    if (basic.get('answer') and len(basic.get('distractors', [])) >= 3
+            and basic['topic'] not in seen_topics and norm(basic['answer']) not in seen_answers):
+        items.append(basic)
+    return items
 
 
 # For common, explicitly extractable archaeological facts, asking the model to
@@ -267,12 +307,13 @@ class DiversityGuard:
     def __init__(self, name, excluded):
         self.name, self.excluded, self.accepted = name, list(excluded), []
 
-    def accept(self, candidate):
+    def accept(self, candidate, *, source_topic=None):
         question = candidate['question']
         quote = candidate['evidenceQuote']
         answer = candidate['options'][candidate['correctIndex']]
         validate_language(candidate,quote,self.name)
-        source_topic = question_guidance(self.name, quote)['topic']
+        if source_topic is None:
+            source_topic = question_guidance(self.name, quote)['topic']
         question_text = without_name(question, self.name)
         question_topic = facet(question, self.name)
         if source_topic in {topic for topic, _ in HISTORICAL_QUESTIONS}:

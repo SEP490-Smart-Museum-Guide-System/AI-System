@@ -126,7 +126,7 @@ def evidence_passages(source):
     return passages
 
 
-def validate_indexed_question(text, source, passages, target_index, excluded, name=''):
+def validate_indexed_question(text, source, passages, target_index, excluded, name='', guidance=None):
     reason = 'unknown'
     try:
         item = json.loads(text)
@@ -141,7 +141,8 @@ def validate_indexed_question(text, source, passages, target_index, excluded, na
         if quote not in source:
             reason = 'quote_not_in_source'
             raise ValueError(reason)
-        guidance = question_guidance(name, quote)
+        if guidance is None:
+            guidance = question_guidance(name, quote)
         constrained = bool(guidance['answer'] and len(guidance['distractors']) >= 3)
         try:
             result = validate_draft(json.dumps({'question': item['question'], 'options': item['options'],
@@ -184,9 +185,12 @@ def with_options(question, name, quote, guidance):
         'correctIndex':options.index(answer_display)},ensure_ascii=False)
 
 
-def generate_grounded_question(engine, name, source, difficulty, excluded, passages, target_index, attempt, feedback=None):
+def generate_grounded_question(engine, name, source, difficulty, excluded, passages, target_index, attempt, feedback=None, *, guidance_override=None, force_unconstrained=False):
     quote = passages[target_index]
-    guidance = question_guidance(name, quote)
+    if force_unconstrained:
+        guidance = {'topic': None, 'question': None, 'answer': None, 'distractors': []}
+    else:
+        guidance = guidance_override if guidance_override is not None else question_guidance(name, quote)
     constrained = bool(guidance['answer'] and len(guidance['distractors']) >= 3)
     excluded_norm = {norm(x) for x in (excluded or [])}
     can_use_reviewed_stem = (
@@ -203,7 +207,7 @@ def generate_grounded_question(engine, name, source, difficulty, excluded, passa
         # verbatim answer span, and verified Vietnamese distractors. Skip redundant LLM
         # paraphrasing while still running the full grounding & diversity validators.
         candidate = with_options(guidance['question'], name, quote, guidance)
-        return validate_indexed_question(candidate, source, passages, target_index, excluded, name)
+        return validate_indexed_question(candidate, source, passages, target_index, excluded, name, guidance=guidance)
     fields = {
         'artifactName': name, 'TARGET_EVIDENCE': {'id': target_index, 'text': quote},
         'EXCLUDED': excluded, 'DIFFICULTY': difficulty, 'QUESTION_HINT': guidance['question'],
@@ -245,7 +249,7 @@ def generate_grounded_question(engine, name, source, difficulty, excluded, passa
                     text = with_options(value['question'], name, passages[target_index], guidance)
                 except (ValueError,TypeError,KeyError) as error:
                     raise CandidateFailure('question_schema','Chỉ trả JSON một trường question bằng tiếng Việt, không thêm options hoặc đáp án.') from error
-            return validate_indexed_question(text,source,passages,target_index,excluded,name)
+            return validate_indexed_question(text,source,passages,target_index,excluded,name,guidance=guidance)
         return engine.generate_json(prompt, validate,
             max_new_tokens=80 if constrained else 220, prefix=prefix, deadline_seconds=80,
             temperature=0.35 if attempt > 1 else 0.0,
