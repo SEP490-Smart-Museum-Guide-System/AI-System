@@ -5,7 +5,7 @@ import io
 import logging
 import math
 import re
-import struct
+import sys
 from threading import Lock
 import unicodedata
 import wave
@@ -154,11 +154,12 @@ class SpeechBusy(RuntimeError):
 
 
 class PiperSynthesizer:
-    # Both voices share the same Azure CPU allocation.
-    _generation_lock = Lock()
-
     def __init__(self, language: str = "vi") -> None:
         settings = get_settings(language)
+        # Each voice (vi / en) owns an independent sherpa-onnx OfflineTts instance,
+        # so Vietnamese and English can synthesize concurrently while calls to the
+        # same voice stay serialized safely.
+        self._generation_lock = Lock()
         vits = sherpa_onnx.OfflineTtsVitsModelConfig(
             model=str(settings.model_path),
             tokens=str(settings.tokens_path),
@@ -239,18 +240,24 @@ class PiperSynthesizer:
 
 
 def _to_pcm_wav(samples: object, sample_rate: int) -> bytes:
+    pcm = array('h')
+    for sample in samples:  # type: ignore[union-attr]
+        raw = float(sample)
+        if not math.isfinite(raw):
+            raise ValueError("Bộ đọc trả mẫu âm thanh không hợp lệ.")
+        if raw > 1.0:
+            raw = 1.0
+        elif raw < -1.0:
+            raw = -1.0
+        pcm.append(round(raw * 32767))
+    if sys.byteorder != "little":
+        pcm.byteswap()
     output = io.BytesIO()
     with wave.open(output, "wb") as wav_file:
         wav_file.setnchannels(1)
         wav_file.setsampwidth(2)
         wav_file.setframerate(sample_rate)
-        pcm = bytearray()
-        for sample in samples:  # type: ignore[union-attr]
-            if not math.isfinite(float(sample)):
-                raise ValueError("Bộ đọc trả mẫu âm thanh không hợp lệ.")
-            value = max(-1.0, min(1.0, float(sample)))
-            pcm.extend(struct.pack("<h", round(value * 32767)))
-        wav_file.writeframes(pcm)
+        wav_file.writeframes(pcm.tobytes())
     return output.getvalue()
 
 

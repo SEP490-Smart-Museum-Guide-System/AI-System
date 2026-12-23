@@ -43,14 +43,26 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(list(small.directory.glob('*.wav')), [])
         self.assertEqual(list(small.directory.glob('*.part')), [])
 
-    def synthesizer(self):
+    def synthesizer(self, language='vi'):
         synth = PiperSynthesizer.__new__(PiperSynthesizer)
-        synth._voice, synth._model_identity = 'vi_VN-test', 'model-a'
+        synth._voice, synth._model_identity = f'{language}-test', 'model-a'
+        synth._language = language
         synth._cache, synth._queue_timeout, synth._generation_lock = self.cache, 0, Lock()
         synth._speed_factor, synth._silence_scale, synth._paragraph_pause_ms = 0.9, 1.0, 450
         synth._sentence_pause_ms, synth._clause_pause_ms = 320, 140
         synth._tts = SimpleNamespace(generate=Mock(return_value=SimpleNamespace(samples=[0.1] * 8, sample_rate=16000)))
         return synth
+
+    def test_vietnamese_and_english_voices_synthesize_concurrently_without_blocking_each_other(self):
+        vi = self.synthesizer('vi')
+        en = self.synthesizer('en')
+        vi._generation_lock.acquire()
+        try:
+            audio, hit = en.generate('Look at this ceramic vase.', 1.0)
+            self.assertFalse(hit)
+            self.assertEqual(audio[:4], b'RIFF')
+        finally:
+            vi._generation_lock.release()
 
     def test_speed_and_model_identity_do_not_collide_and_vietnamese_is_normalized(self):
         synth = self.synthesizer()
