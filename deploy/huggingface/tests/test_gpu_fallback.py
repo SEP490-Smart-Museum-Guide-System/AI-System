@@ -321,6 +321,48 @@ class GpuFallbackTests(unittest.TestCase):
         translator.warm_async()
         self.assertTrue(warmed.wait(timeout=2.0))
 
+    def test_kinnari_narration_avoids_tiny_fragments_and_502_candidate_failure_maps_to_model_draft_rejected(self):
+        from grounded_quiz import evidence_passages
+        from quiz_quality import CandidateFailure, question_guidance
+        from quiz_set import generate_quiz_set
+
+        text = (
+            'Quý khách hãy cùng nhìn vào chiếc bình gốm hoa nâu này – một hiện vật có hình dáng rất khác biệt, '
+            'với thiết kế đầu người, thân chim, mang đậm dấu ấn độc đáo của thời Lý.\n\n'
+            'Chiếc bình được chế tác bằng kỹ thuật thủ công, từng phần được làm riêng rồi ghép lại, '
+            'thể hiện sự tinh tế và khéo léo trong việc phối hợp giữa các yếu tố hình khối.\n\n'
+            'Dù chưa rõ chính xác chức năng, nhưng có thể bình này đã góp mặt trong những buổi lễ cung đình '
+            'hoặc nghi lễ tôn giáo thời kỳ đó, phản ánh nét văn hóa và tín ngưỡng của thời đại.'
+        )
+        passages = evidence_passages(text)
+        self.assertEqual(len(passages), 3)
+        self.assertFalse(any(len(p.split()) < 4 for p in passages), passages)
+        self.assertEqual(question_guidance('test', passages[0])['answer'], 'gốm hoa nâu')
+        self.assertEqual(question_guidance('test', passages[1])['answer'], 'thủ công')
+
+        # single_attempt_quiz limits each failing unconstrained passage to 1 attempt on CPU fallback.
+        calls = []
+        class SingleAttemptCpu:
+            lock = threading.Lock()
+            fast_constrained = True
+            single_attempt_quiz = True
+
+            def generate_json(self, prompt, validator, **kwargs):
+                calls.append(prompt)
+                raise CandidateFailure('grounding', 'bad draft')
+
+        res = generate_quiz_set(SingleAttemptCpu(), 'test', text, 'medium', [], 5)
+        self.assertEqual(res['generatedCount'], 2)
+        self.assertEqual(len(calls), 1)
+
+        # Any 502 CandidateFailure emits MODEL_DRAFT_REJECTED and strips internal prompt tokens.
+        entry = _load_space_app()
+        raw_err = CandidateFailure('grounding', 'Chỉ dùng đáp án có nguyên văn trong TARGET_EVIDENCE, kèm ba phương án khác.')
+        self.assertEqual(entry._chat_failure_code(raw_err), 'MODEL_DRAFT_REJECTED')
+        sanitized = entry._public_error_detail(raw_err)
+        self.assertNotIn('TARGET_EVIDENCE', sanitized)
+        self.assertIn('đoạn tư liệu', sanitized)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -73,11 +73,30 @@ def reset_zerogpu_cooldown():
     _ZEROGPU_COOLDOWN_UNTIL = 0.0
 
 
+INTERNAL_PROMPT_MARKERS = (
+    'TARGET_EVIDENCE', 'ANSWER_HINT', 'DISTRACTOR_CHOICES',
+    'EXPECTED_ANSWER', 'QUESTION_HINT', 'EXCLUDED', 'JSON',
+)
+PUBLIC_DRAFT_REJECTED_MESSAGE = 'AI chưa tạo thêm được câu hỏi bám sát đoạn tư liệu hiện có. Hãy bổ sung thêm chi tiết lịch sử hoặc bấm Tạo tiếp.'
+
+
+def _public_error_detail(error):
+    text = str(error or '').strip()
+    if not text or any(marker in text for marker in INTERNAL_PROMPT_MARKERS):
+        return PUBLIC_DRAFT_REJECTED_MESSAGE
+    return text
+
+
 def _chat_failure_code(error, default='MODEL_DRAFT_REJECTED'):
+    status = getattr(error, 'status', 502)
+    # Any 502 ChatFailure/CandidateFailure (grounding, wrong_topic, schema, duplicate)
+    # MUST emit MODEL_DRAFT_REJECTED so Backend treats it as a non-retryable 422
+    # instead of re-running the entire heavy request 3 times as a transient 502.
+    if status == 502:
+        return 'MODEL_DRAFT_REJECTED'
     explicit = getattr(error, 'code', None)
     if explicit:
         return explicit
-    status = getattr(error, 'status', 502)
     if status == 504:
         return 'HF_QUEUE_TIMEOUT'
     if status == 429:
@@ -144,7 +163,7 @@ def gpu_narration(payload):
         request = QuizPayload.model_validate(payload)
         return {'ok': True, 'result': generate_draft(NARRATION_ENGINE, request)}
     except ChatFailure as error:
-        return {'ok': False, 'error': {'status': error.status, 'detail': str(error),
+        return {'ok': False, 'error': {'status': error.status, 'detail': _public_error_detail(error),
                                       'code': _chat_failure_code(error)}}
     except Exception as error:
         LOGGER.warning('GPU narration worker error: %s', type(error).__name__)
@@ -289,7 +308,7 @@ async def direct_dedicated_gpu_narration(body, response):
     try:
         result = await asyncio.to_thread(generate_draft, NARRATION_ENGINE, body)
     except ChatFailure as error:
-        raise HTTPException(error.status, str(error),
+        raise HTTPException(error.status, _public_error_detail(error),
                             headers={'X-AI-Error-Code': _chat_failure_code(error)}) from error
     response.headers['X-AI-Runtime'] = 'dedicated-gpu'
     return result
@@ -310,7 +329,7 @@ async def direct_dedicated_gpu_quiz(body, response, count):
             translator=TRANSLATOR, budget_seconds=budget,
         )
     except ChatFailure as error:
-        raise HTTPException(error.status, str(error),
+        raise HTTPException(error.status, _public_error_detail(error),
                             headers={'X-AI-Error-Code': _chat_failure_code(error)}) from error
     response.headers['X-AI-Runtime'] = 'dedicated-gpu'
     return result
@@ -372,7 +391,7 @@ async def cpu_draft(body, response, count=None, budget_seconds=170):
     try:
         result = await asyncio.to_thread(CPU_STUDIO.generate, body, count, budget_seconds=budget_seconds)
     except ChatFailure as error:
-        raise HTTPException(error.status, str(error),
+        raise HTTPException(error.status, _public_error_detail(error),
                             headers={'X-AI-Error-Code': _chat_failure_code(error, default='CPU_STUDIO_FAILED')}) from error
     response.headers['X-AI-Runtime'] = 'onnx-cpu'
     return result

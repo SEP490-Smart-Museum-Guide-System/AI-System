@@ -21,6 +21,7 @@ class DeadlineEngine:
         self.engine, self.deadline, self.clock = engine, deadline, clock
         self.lock = engine.lock
         self.fast_constrained = getattr(engine, 'fast_constrained', False)
+        self.single_attempt_quiz = getattr(engine, 'single_attempt_quiz', False)
 
     def generate_json(self, prompt, validator, **kwargs):
         remaining = self.deadline - self.clock()
@@ -155,6 +156,7 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
     pending_vi = []
     needed = count - len(questions)
 
+    attempts_per_passage = (1,) if getattr(bounded, 'single_attempt_quiz', False) else (1, 2)
     for target_index in order:
         if len(questions) + len(pending_vi) >= count or calls >= max_calls:
             break
@@ -162,7 +164,7 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
             continue
         previous = [*excluded, *(q['question'] for q in questions), *(q['question'] for q in pending_vi)]
         feedback = None
-        for attempt in (1, 2):
+        for attempt in attempts_per_passage:
             if calls >= max_calls:
                 break
             calls += 1
@@ -207,7 +209,10 @@ def generate_quiz_set(engine, name, source, difficulty, excluded, count=5, *, la
     complete = len(questions) == count
     if not complete:
         if last_error:
-            warnings.append(str(last_error))
+            msg = str(last_error)
+            if any(marker in msg for marker in ('TARGET_EVIDENCE', 'ANSWER_HINT', 'DISTRACTOR_CHOICES', 'EXPECTED_ANSWER', 'JSON')):
+                msg = 'Một số đoạn tư liệu chưa đủ dữ kiện rõ để đặt câu hỏi trắc nghiệm bám sát nguồn.'
+            warnings.append(msg)
         if len(order) < count and not source_questions:
             warnings.append('Chưa đủ đoạn tư liệu khác nhau để phân bổ mỗi câu một dữ kiện; hãy bổ sung nguồn.')
         warnings.insert(0, f'Mới tạo {len(questions)}/{count} câu hợp lệ. Bộ câu hỏi chưa hoàn tất; cần kiểm tra và tạo tiếp.')

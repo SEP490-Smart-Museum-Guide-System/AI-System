@@ -19,10 +19,12 @@ REVISION = 'd54957e3af1be04546436e874a60fe386041b244'
 # Set SMGS_CPU_NARRATION_MODEL_ID / SMGS_CPU_NARRATION_REVISION to override.
 NARRATION_MODEL_ID = os.environ.get('SMGS_CPU_NARRATION_MODEL_ID', MODEL_ID)
 NARRATION_REVISION = os.environ.get('SMGS_CPU_NARRATION_REVISION', REVISION if NARRATION_MODEL_ID == MODEL_ID else None)
-# BE/frontend requests time out at 240s; a 60s queue wait plus the 170s CPU
-# inference budget leaves a small response margin for the active request.
-CPU_SLOT_WAIT_SECONDS = 60
+# Keep each CPU HTTP call well inside HF Spaces' reverse-proxy gateway timeout (~60-120s)
+# so partial quiz sets return 200 OK instead of getting dropped with an upstream 502.
+CPU_SLOT_WAIT_SECONDS = 30
 MAX_CPU_QUEUE_WAITERS = 8
+CPU_QUIZ_BUDGET_SECONDS = max(25.0, min(float(os.environ.get('SMGS_CPU_QUIZ_BUDGET_SECONDS', '45')), 150.0))
+CPU_NARRATION_BUDGET_SECONDS = max(30.0, min(float(os.environ.get('SMGS_CPU_NARRATION_BUDGET_SECONDS', '55')), 170.0))
 
 
 def _detect_cpu_threads():
@@ -85,8 +87,9 @@ class CpuStudio:
 
         class Adapter:
             lock = engine.lock
-            draft_budget_seconds = 170
+            draft_budget_seconds = CPU_NARRATION_BUDGET_SECONDS
             fast_constrained = True
+            single_attempt_quiz = True
             def generate_json(self, prompt, validator, **kwargs):
                 # Preserve greedy quiz decoding (prefix starts with '{'). Narration
                 # (empty prefix) keeps bounded repetition penalty/prose settings even
@@ -96,9 +99,11 @@ class CpuStudio:
                     kwargs.pop('temperature', None)
                     kwargs.pop('seed', None)
                     kwargs.pop('repetition_penalty', None)
-                if kwargs.get('max_new_tokens'):
+                    if kwargs.get('max_new_tokens'):
+                        kwargs['max_new_tokens'] = min(kwargs['max_new_tokens'], 150)
+                elif kwargs.get('max_new_tokens'):
                     kwargs['max_new_tokens'] = min(kwargs['max_new_tokens'], 384)
-                kwargs['deadline_seconds'] = min(kwargs.get('deadline_seconds') or 170, 170)
+                kwargs['deadline_seconds'] = min(kwargs.get('deadline_seconds') or CPU_NARRATION_BUDGET_SECONDS, CPU_NARRATION_BUDGET_SECONDS)
                 return engine.generate_json(prompt, validator, **kwargs)
         return Adapter()
 
@@ -140,8 +145,9 @@ class CpuStudio:
             self._queue_condition.notify_all()
 
     def generate(self, body, count=None, *, budget_seconds=170):
-        total_budget = max(30.0, min(float(budget_seconds or 170), 215.0))
-        slot_wait_cap = min(CPU_SLOT_WAIT_SECONDS, max(5.0, total_budget - 35.0))
+        mode_cap = CPU_NARRATION_BUDGET_SECONDS if body.mode == 'narration' else CPU_QUIZ_BUDGET_SECONDS
+        total_budget = max(25.0, min(float(budget_seconds or mode_cap), mode_cap))
+        slot_wait_cap = min(CPU_SLOT_WAIT_SECONDS, max(5.0, total_budget - 20.0))
         queue_wait = self._acquire_slot(body.mode, wait_seconds=slot_wait_cap)
         started = time.monotonic()
         LOGGER.warning('CPU draft started mode=%s sourceChars=%d queueWaitSeconds=%.1f budgetSeconds=%.1f',
@@ -164,7 +170,7 @@ class CpuStudio:
                     LOGGER.error('CPU model initialization failed type=%s', type(error).__name__)
                     raise ChatFailure('Model CPU chưa tải xong. Vui lòng thử lại sau.', 503) from error
             elapsed = queue_wait + (time.monotonic() - started)
-            inference_budget = max(20.0, min(170.0, total_budget - elapsed))
+            inference_budget = max(15.0, min(mode_cap, total_budget - elapsed))
             if body.mode == 'narration':
                 return generate_draft(_BudgetedEngine(engine, inference_budget), body)
             result = generate_quiz_set(engine, body.artifactName, body.sourceText, body.difficulty,

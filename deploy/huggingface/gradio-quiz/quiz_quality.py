@@ -104,9 +104,12 @@ HISTORICAL_FACTS = (
      r'(?:trong nước và quốc tế|quốc tế và trong nước|địa phương|quốc tế|trong nước))\b',
      'Tư liệu nhắc đến những ai là đối tượng được giới thiệu di sản?',
      ('Riêng hội đồng thẩm định', 'Chỉ các thợ phục chế', 'Riêng đoàn khảo cổ', 'Chỉ các nhà sưu tập')),
-    ('ceramic_type', r'\b(?:dòng|loại)\s+(gốm (?:hoa lam|men ngọc|hoa nâu|men trắng|men nâu|men rạn))\b',
+    ('ceramic_type', r'\b(?:dòng|loại|bình|ấm|đĩa|bát|lọ|chậu|tượng)\s+(gốm (?:hoa lam|men ngọc|hoa nâu|men trắng|men nâu|men rạn))\b',
      'Dòng gốm nào được nhấn mạnh trong tư liệu?',
      ('Gốm men ngọc', 'Gốm hoa nâu', 'Gốm men rạn', 'Gốm men trắng', 'Gốm men đen')),
+    ('dynasty', r'(?:của|thuộc|vào|dưới)\s+(thời(?:\s+kỳ)?\s+(?:Lý\s*[–-]\s*Trần|Lý|Trần|Lê(?:\s+sơ|\s+Trung\s+hưng)?|Nguyễn|Mạc|Đinh|Tiền\s+Lê|Hồ|Tây\s+Sơn|Đông\s+Sơn|Chăm\s*pa|Óc\s+Eo))\b',
+     'Theo tư liệu, hiện vật gắn với thời kỳ nào?',
+     ('Thời nhà Nguyễn', 'Thời Tây Sơn', 'Thời Đông Sơn', 'Thời nhà Hồ', 'Thời nhà Mạc')),
     ('owner_user', r'(?:từng được|được)\s+((?:ông|bà|đồng chí|anh hùng|chiến sĩ)\s+'
      rf'(?-i:{CAPITALIZED_WORD}(?: {CAPITALIZED_WORD}){{1,4}}))',
      'Theo tư liệu, hiện vật từng gắn liền với hoặc được ai sử dụng?',
@@ -146,6 +149,7 @@ HISTORICAL_QUESTIONS = (
     ('motif', r'(?:con vật|loài|linh vật|động vật|hình tượng) nào|hình (?:con |loài )?gì'),
     ('audience', r'công chúng nào|những ai|đối tượng nào|đến ai|tới ai|cho ai'),
     ('ceramic_type', r'(?:dòng|loại) gốm (?:nào|gì)'),
+    ('dynasty', r'(?:thời kỳ|triều đại|giai đoạn|thời) nào'),
     ('owner_user', r'(?:được ai|gắn (?:với|liền với) ai|ai (?:đã |từng )?sử dụng|của ai|người nào)'),
     ('surface_condition', r'(?:dấu vết|tình trạng|bề mặt)[^?]{0,35}(?:nào|gì|ra sao)'),
     ('culture', r'văn hóa (?:nào|gì)|thuộc (?:nền )?văn hóa'),
@@ -169,11 +173,11 @@ def question_guidance(name, quote):
     if topic == 'shape' and norm(quote).startswith('miệng'):
         stems['shape']=f'Theo tư liệu, miệng của {name} có đặc điểm gì?'
     patterns = {
-        'purpose':r'(?:dùng|sử dụng) (?:để|làm)\s+(.+?)[.!?]*$',
+        'purpose':r'(?:dùng|sử dụng) (?:để|làm)\s+(.+?)(?=[,;.!?]|$)',
         'material':r'(?:(?:chất liệu|vật liệu)\s*(?:là|:)|(?:làm|chế tác)\s+(?:từ|bằng))\s*(.+?)'
             r'(?=\s+(?:được\s+)?(?:dùng|sử dụng|có|gồm|và|nhưng|trong|theo)\b|[,;.!?]|$)',
-        'technique':r'(?:kỹ thuật|phương pháp)\s+(.+?)[.!?]*$',
-        'decoration':r'(?:hoa văn|họa tiết)\s+(.+?)[.!?]*$',
+        'technique':r'(?:kỹ thuật|phương pháp)\s+(.+?)(?=[,;.!?]|$)',
+        'decoration':r'(?:hoa văn|họa tiết)\s+(.+?)(?=[,;.!?]|$)',
         'shape':r'\b(loe rộng|hình bán nguyệt|hình chữ nhật|hình bầu dục|hình trụ dài|hình trụ|hình cầu|hình hộp|hình nón|hình vuông|hình tròn|dáng tròn)\b',
     }
     match=re.search(patterns.get(topic,r'(?!)'),quote,re.I)
@@ -220,7 +224,8 @@ def split_passages(source):
         if not sentence or META.search(sentence):
             continue
         clauses = re.split(r'(?<!\d),(?!\d)\s*|\s+và\s+', sentence)
-        pieces = clauses if not historical_guidance(sentence) and sum(facet(part) is not None for part in clauses) >= 2 else [sentence]
+        substantial_clauses = len(clauses) >= 2 and all(len(part.strip().split()) >= 4 for part in clauses)
+        pieces = clauses if substantial_clauses and not historical_guidance(sentence) and sum(facet(part) is not None for part in clauses) >= 2 else [sentence]
         for piece in pieces:
             piece = piece.strip()
             while len(piece) > 1000:
